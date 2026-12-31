@@ -1,0 +1,10 @@
+case,policy,processes,invariants,result,distinct_states,depth,counterexample_steps
+"reserve: crash, ambiguous commit, two replicas, restore",reserve,2,SafeRelease and SafeSign,holds,3576275,25,
+"reserve, allocator restored with the store (A1 violated)",reserve,2,SafeRelease,violated (SafeRelease),2604,8,8
+"reserve, process memory cloned (A4 violated)",reserve,2,SafeRelease,violated (SafeRelease),37202,10,10
+"M1: crash, ambiguous commit, two replicas",cas,2,SafeRelease,holds,22720,17,
+"M1: same, stronger property (no leaf signed twice)",cas,2,SafeSign,violated (SafeSign),8,3,3
+M1 with restore,cas,2,SafeRelease,violated (SafeRelease),1122,9,8
+"local counter, one process: crash, ambiguous commit",local,1,SafeRelease and SafeSign,holds,4268,17,
+"local counter, two replicas",local,2,SafeRelease,violated (SafeRelease),405,7,7
+"local counter, one process, restore",local,1,SafeRelease,violated (SafeRelease),359,8,8

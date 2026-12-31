@@ -1,0 +1,13 @@
+Policy,Fault,reps,requests,signed,reused_M2,violations,runs_with_violation,cosigs_verified,bad_sigs,crashes,block_allocs
+local,none,3,4500,1972,2528,0,0,1972,0,0,0
+local,crash,3,4500,1879,2539,0,0,1879,0,82,0
+local,ha,3,5925,1656,2162,529,3,1656,0,0,0
+local,restore,3,4509,1976,2524,605,3,1976,0,0,0
+cas,none,3,4500,1972,2528,0,0,1972,0,0,13
+cas,crash,3,4500,1879,2539,0,0,1879,0,82,12
+cas,ha,3,5911,1662,2159,0,0,1662,0,0,16
+cas,restore,3,4509,1976,2524,463,3,1976,0,0,15
+reserve,none,3,4500,1972,2528,0,0,1972,0,0,13
+reserve,crash,3,4500,1879,2539,0,0,1879,0,82,175
+reserve,ha,3,5925,1649,2172,0,0,1649,0,0,24
+reserve,restore,3,4509,1976,2524,0,0,1976,0,0,21

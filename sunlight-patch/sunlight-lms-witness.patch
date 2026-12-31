@@ -1,0 +1,2672 @@
+diff --git a/cmd/hbstool/main.go b/cmd/hbstool/main.go
+new file mode 100644
+index 0000000..32c2879
+--- /dev/null
++++ b/cmd/hbstool/main.go
+@@ -0,0 +1,97 @@
++// Command hbstool signs and verifies single-tree LMS signatures with
++// internal/hbs, for cross-checking against other RFC 8554 implementations.
++//
++//	hbstool sign LMSTYPE OTSTYPE Q MSGFILE OUTPREFIX   (writes OUTPREFIX.pub, OUTPREFIX.sig)
++//	hbstool verify PUBFILE MSGFILE SIGFILE             (prints 1 or 0)
++package main
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++	"time"
++
++	"filippo.io/sunlight/internal/hbs"
++)
++
++func must(err error) {
++	if err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(2)
++	}
++}
++
++func main() {
++	if len(os.Args) >= 7 && os.Args[1] == "sign" {
++		lt, _ := strconv.Atoi(os.Args[2])
++		ot, _ := strconv.Atoi(os.Args[3])
++		q, _ := strconv.Atoi(os.Args[4])
++		msg, err := os.ReadFile(os.Args[5])
++		must(err)
++		var I [16]byte
++		for i := range I {
++			I[i] = byte(0xA0 + i)
++		}
++		seed := make([]byte, 32)
++		for i := range seed {
++			seed[i] = byte(0x11*(i%15) + 3)
++		}
++		t0 := time.Now()
++		k, err := hbs.NewPrivateKey(uint32(lt), uint32(ot), seed, I)
++		must(err)
++		kg := time.Since(t0)
++		t0 = time.Now()
++		sig, err := k.SignAt(uint32(q), msg)
++		must(err)
++		sg := time.Since(t0)
++		must(os.WriteFile(os.Args[6]+".pub", k.PublicKey(), 0644))
++		must(os.WriteFile(os.Args[6]+".sig", sig, 0644))
++		t0 = time.Now()
++		ok := hbs.Verify(k.PublicKey(), msg, sig)
++		fmt.Printf("keygen_s=%.3f sign_ms=%.3f verify_ms=%.3f sig_bytes=%d self_verify=%v\n",
++			kg.Seconds(), float64(sg.Microseconds())/1000, float64(time.Since(t0).Microseconds())/1000, len(sig), ok)
++		return
++	}
++	if len(os.Args) >= 8 && os.Args[1] == "hss-sign" {
++		// hbstool hss-sign TOPTYPE BOTTYPE OTSTYPE Q MSGFILE OUTPREFIX
++		lt0, _ := strconv.Atoi(os.Args[2])
++		lt1, _ := strconv.Atoi(os.Args[3])
++		ot, _ := strconv.Atoi(os.Args[4])
++		q, _ := strconv.ParseUint(os.Args[5], 10, 32)
++		msg, err := os.ReadFile(os.Args[6])
++		must(err)
++		var I [16]byte
++		for i := range I {
++			I[i] = byte(0xA0 + i)
++		}
++		seed := make([]byte, 32)
++		for i := range seed {
++			seed[i] = byte(0x11*(i%15) + 3)
++		}
++		k, err := hbs.NewHSSKey(uint32(lt0), uint32(lt1), uint32(ot), seed, I)
++		must(err)
++		sig, err := k.SignAt(uint32(q), msg)
++		must(err)
++		must(os.WriteFile(os.Args[7]+".pub", k.PublicKey(), 0644))
++		must(os.WriteFile(os.Args[7]+".sig", sig, 0644))
++		leaf, _ := hbs.LeafOf(k.Alg(), sig)
++		fmt.Printf("sig_bytes=%d leaf=%d self_verify=%v\n", len(sig), leaf, hbs.VerifyHSS(k.PublicKey(), msg, sig))
++		return
++	}
++	if len(os.Args) >= 5 && os.Args[1] == "verify" {
++		pub, err := os.ReadFile(os.Args[2])
++		must(err)
++		msg, err := os.ReadFile(os.Args[3])
++		must(err)
++		sig, err := os.ReadFile(os.Args[4])
++		must(err)
++		if hbs.Verify(pub, msg, sig) {
++			fmt.Println(1)
++			return
++		}
++		fmt.Println(0)
++		os.Exit(1)
++	}
++	fmt.Fprintln(os.Stderr, "usage: hbstool sign|verify ...")
++	os.Exit(2)
++}
+diff --git a/internal/hbs/anchor.go b/internal/hbs/anchor.go
+new file mode 100644
+index 0000000..2f7ab3b
+--- /dev/null
++++ b/internal/hbs/anchor.go
+@@ -0,0 +1,52 @@
++package hbs
++
++import (
++	"errors"
++	"fmt"
++
++	"filippo.io/torchwood"
++	"golang.org/x/mod/sumdb/note"
++	"golang.org/x/mod/sumdb/tlog"
++)
++
++// CheckAnchored is the check a client makes for a log in anchor mode.
++//
++// checkpoint is the text of a checkpoint the client wants the hash-based
++// assurance for; its own signatures (the log's, and the witnesses' Ed25519 or
++// ML-DSA cosignatures) are checked by the caller as for any checkpoint.
++// anchor is a signed note of the same log, of the same or a larger size, that
++// carries the witness's hash-based cosignature, and proof is a consistency
++// proof from the checkpoint's tree to the anchor's tree.
++//
++// If it returns nil, the checkpoint is a prefix of a history that the witness
++// has cosigned with its hash-based key.
++func CheckAnchored(v *Verifier, checkpoint string, anchor []byte, proof tlog.TreeProof) error {
++	c, err := torchwood.ParseCheckpoint(checkpoint)
++	if err != nil {
++		return fmt.Errorf("checkpoint: %w", err)
++	}
++	n, err := note.Open(anchor, note.VerifierList(v))
++	if err != nil {
++		return fmt.Errorf("anchor carries no valid hash-based cosignature: %w", err)
++	}
++	a, err := torchwood.ParseCheckpoint(n.Text)
++	if err != nil {
++		return fmt.Errorf("anchor: %w", err)
++	}
++	if a.Origin != c.Origin {
++		return errors.New("anchor is from another log")
++	}
++	if c.N > a.N {
++		return errors.New("anchor is older than the checkpoint")
++	}
++	if c.N == a.N {
++		if c.Hash != a.Hash {
++			return errors.New("checkpoint differs from the anchor of the same size")
++		}
++		return nil
++	}
++	if c.N == 0 {
++		return nil // the empty tree is a prefix of every tree
++	}
++	return tlog.CheckTree(proof, a.N, a.Hash, c.N, c.Hash)
++}
+diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
+new file mode 100644
+index 0000000..d245fca
+--- /dev/null
++++ b/internal/hbs/cosigner.go
+@@ -0,0 +1,279 @@
++package hbs
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strconv"
++	"sync"
++	"time"
++
++	"filippo.io/torchwood"
++	"golang.org/x/crypto/cryptobyte"
++	"golang.org/x/mod/sumdb/tlog"
++)
++
++// AlgCosignatureLMS is an EXPERIMENTAL, unassigned signed-note signature type
++// byte used by this prototype for LMS cosignatures (c2sp.org/signed-note
++// assigns 0x04 to Ed25519 and 0x06 to ML-DSA-44 cosignatures).
++const AlgCosignatureLMS = 0x7e
++
++func keyHash(name string, key []byte) uint32 {
++	s := sha256.New()
++	s.Write([]byte(name))
++	s.Write([]byte("\n"))
++	s.Write(key)
++	return binary.BigEndian.Uint32(s.Sum(nil))
++}
++
++var emptyHash = tlog.Hash(sha256.Sum256(nil))
++
++// cosignedMessage is the subtree/v1 message that torchwood signs for ML-DSA-44
++// cosignatures over a full checkpoint (start = 0).
++func cosignedMessage(name string, t uint64, checkpoint []byte) ([]byte, error) {
++	c, err := torchwood.ParseCheckpoint(string(checkpoint))
++	if err != nil {
++		return nil, fmt.Errorf("message being signed is not a valid checkpoint: %w", err)
++	}
++	if c.Extension != "" {
++		return nil, errors.New("LMS cosignatures do not support checkpoints with extension lines")
++	}
++	if string(checkpoint) != c.String() {
++		return nil, errors.New("message being signed does not match parsed checkpoint")
++	}
++	if c.N == 0 && c.Hash != emptyHash {
++		return nil, errors.New("bad empty tree hash")
++	}
++	b := &cryptobyte.Builder{}
++	b.AddBytes([]byte("subtree/v1\n\x00"))
++	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte(name)) })
++	b.AddUint64(t)
++	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte(c.Origin)) })
++	b.AddUint64(0)
++	b.AddUint64(uint64(c.N))
++	b.AddBytes(c.Hash[:])
++	return b.Bytes()
++}
++
++// Cosigner produces LMS cosignatures, encoded like torchwood's ML-DSA-44
++// cosignatures as timestamp || signature. It is not a note.Signer itself:
++// Armed returns a one-shot note.Signer bound to a leaf chosen by the caller,
++// so that concurrent requests for different logs cannot mix up leaves.
++type Cosigner struct {
++	name string
++	key  Key
++	hash uint32
++	Now  func() time.Time
++	// VerifyBeforeRelease makes every signature be verified under the public
++	// key before it is returned, so that a computational fault yields an
++	// error instead of a signature.
++	VerifyBeforeRelease bool
++}
++
++func NewCosigner(name string, key Key) *Cosigner {
++	return &Cosigner{name: name, key: key, Now: time.Now,
++		hash: keyHash(name, append([]byte{key.Alg()}, key.PublicKey()...))}
++}
++
++func (s *Cosigner) Name() string    { return s.name }
++func (s *Cosigner) KeyHash() uint32 { return s.hash }
++func (s *Cosigner) Key() Key        { return s.key }
++func (s *Cosigner) Verifier() *Verifier {
++	return NewVerifierAlg(s.name, s.key.Alg(), s.key.PublicKey())
++}
++
++// LastLeaf returns the leaf of this cosigner's cosignature stored in a signed note.
++func (s *Cosigner) LastLeaf(note []byte) (uint32, bool) {
++	cs, _, ok := FindCosignature(note, s.name, s.hash)
++	if !ok {
++		return 0, false
++	}
++	q, err := LeafOf(s.key.Alg(), cs[8:])
++	return q, err == nil
++}
++
++// Armed returns a note.Signer that signs once, with leaf q.
++func (s *Cosigner) Armed(q uint32) *ArmedSigner { return &ArmedSigner{s: s, q: q} }
++
++type ArmedSigner struct {
++	s    *Cosigner
++	q    uint32
++	mu   sync.Mutex
++	used bool
++}
++
++func (a *ArmedSigner) Name() string    { return a.s.name }
++func (a *ArmedSigner) KeyHash() uint32 { return a.s.hash }
++func (a *ArmedSigner) Leaf() uint32    { return a.q }
++func (a *ArmedSigner) Sign(msg []byte) ([]byte, error) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.used {
++		return nil, errors.New("hbs: armed signer already used")
++	}
++	a.used = true
++	t := uint64(a.s.Now().Unix())
++	m, err := cosignedMessage(a.s.name, t, msg)
++	if err != nil {
++		return nil, err
++	}
++	sig, err := a.s.key.SignAt(a.q, m)
++	if err != nil {
++		return nil, err
++	}
++	if a.s.VerifyBeforeRelease {
++		ok := false
++		if a.s.key.Alg() == AlgCosignatureHSS {
++			ok = VerifyHSS(a.s.key.PublicKey(), m, sig)
++		} else {
++			ok = Verify(a.s.key.PublicKey(), m, sig)
++		}
++		if !ok {
++			return nil, errors.New("hbs: signature does not verify; not released")
++		}
++	}
++	return append(binary.BigEndian.AppendUint64(nil, t), sig...), nil
++}
++
++// Verifier checks LMS cosignatures; it implements note.Verifier.
++type Verifier struct {
++	name string
++	alg  byte
++	pub  []byte
++	hash uint32
++}
++
++func NewVerifier(name string, pub []byte) *Verifier {
++	return NewVerifierAlg(name, AlgCosignatureLMS, pub)
++}
++
++// NewVerifierAlg makes a verifier for an LMS or a two-level HSS public key.
++func NewVerifierAlg(name string, alg byte, pub []byte) *Verifier {
++	return &Verifier{name: name, alg: alg, pub: pub, hash: keyHash(name, append([]byte{alg}, pub...))}
++}
++func (v *Verifier) Name() string    { return v.name }
++func (v *Verifier) KeyHash() uint32 { return v.hash }
++func (v *Verifier) Verify(msg, sig []byte) bool {
++	if len(sig) < 8 {
++		return false
++	}
++	m, err := cosignedMessage(v.name, binary.BigEndian.Uint64(sig), msg)
++	if err != nil {
++		return false
++	}
++	if v.alg == AlgCosignatureHSS {
++		return VerifyHSS(v.pub, m, sig[8:])
++	}
++	return Verify(v.pub, m, sig[8:])
++}
++
++// FindCosignature returns the decoded LMS cosignature (timestamp || sig) that
++// signer name/keyHash left in a signed note, if any.
++func FindCosignature(note []byte, name string, kh uint32) ([]byte, []byte, bool) {
++	split := bytes.LastIndex(note, []byte("\n\n"))
++	if split < 0 {
++		return nil, nil, false
++	}
++	prefix := []byte("— " + name + " ")
++	for _, line := range bytes.SplitAfter(note[split+2:], []byte("\n")) {
++		if !bytes.HasPrefix(line, prefix) {
++			continue
++		}
++		raw, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(line[len(prefix):])))
++		if err != nil || len(raw) < 4+8+4 || binary.BigEndian.Uint32(raw) != kh {
++			continue
++		}
++		return raw[4:], line, true
++	}
++	return nil, nil, false
++}
++
++// LastLeaf returns the leaf of the LMS cosignature stored in a signed note.
++func LastLeaf(note []byte, name string, kh uint32) (uint32, bool) {
++	cs, _, ok := FindCosignature(note, name, kh)
++	if !ok {
++		return 0, false
++	}
++	q, err := SignatureLeaf(cs[8:])
++	return q, err == nil
++}
++
++// Allocator hands out blocks of consecutive leaves, each at most once.
++// It must live outside the storage that a backup restore can roll back.
++type Allocator interface {
++	Alloc() (start uint32, err error)
++	BlockSize() uint32
++}
++
++// MemAllocator is an Allocator for tests; it is never rolled back.
++type MemAllocator struct {
++	mu    sync.Mutex
++	next  uint32
++	Size  uint32
++	Limit uint32
++	Count int
++}
++
++func (a *MemAllocator) BlockSize() uint32 { return a.Size }
++func (a *MemAllocator) Alloc() (uint32, error) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.Limit != 0 && a.next+a.Size > a.Limit {
++		return 0, errors.New("hbs: key exhausted")
++	}
++	s := a.next
++	a.next += a.Size
++	a.Count++
++	return s, nil
++}
++
++// FileAllocator persists the next free leaf in a file, fsynced before the
++// block is handed out.
++type FileAllocator struct {
++	mu    sync.Mutex
++	Path  string
++	Size  uint32
++	Limit uint32
++}
++
++func (a *FileAllocator) BlockSize() uint32 { return a.Size }
++func (a *FileAllocator) Alloc() (uint32, error) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	var next uint64
++	if b, err := os.ReadFile(a.Path); err == nil {
++		next, err = strconv.ParseUint(string(bytes.TrimSpace(b)), 10, 32)
++		if err != nil {
++			return 0, err
++		}
++	} else if !os.IsNotExist(err) {
++		return 0, err
++	}
++	if a.Limit != 0 && next+uint64(a.Size) > uint64(a.Limit) {
++		return 0, errors.New("hbs: key exhausted")
++	}
++	tmp := a.Path + ".tmp"
++	f, err := os.Create(tmp)
++	if err != nil {
++		return 0, err
++	}
++	fmt.Fprintf(f, "%d\n", next+uint64(a.Size))
++	if err := f.Sync(); err != nil {
++		f.Close()
++		return 0, err
++	}
++	f.Close()
++	if err := os.Rename(tmp, a.Path); err != nil {
++		return 0, err
++	}
++	if d, err := os.Open(filepath.Dir(a.Path)); err == nil {
++		d.Sync()
++		d.Close()
++	}
++	return uint32(next), nil
++}
+diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
+new file mode 100644
+index 0000000..3b9c00f
+--- /dev/null
++++ b/internal/hbs/hss.go
+@@ -0,0 +1,316 @@
++package hbs
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++// Key is a stateful hash-based signing key whose leaf is chosen by the caller.
++type Key interface {
++	// Alg is the signed-note signature type byte of cosignatures made with the key.
++	Alg() byte
++	Leaves() uint32
++	PublicKey() []byte
++	SignAt(q uint32, msg []byte) ([]byte, error)
++}
++
++// Alg of a single-tree LMS key.
++func (k *PrivateKey) Alg() byte { return AlgCosignatureLMS }
++
++// AlgCosignatureHSS is an EXPERIMENTAL, unassigned signature type byte for
++// cosignatures made with a two-level HSS key.
++const AlgCosignatureHSS = 0x7d
++
++// HSSKey is a two-level HSS key (RFC 8554, section 6): the leaves of a top LMS
++// tree sign the public keys of bottom LMS trees, and the leaves of the bottom
++// trees sign messages. Leaf Q of the key is leaf Q mod 2^hb of bottom tree
++// Q div 2^hb. Bottom trees are derived from the seed on demand and kept in
++// memory; with CacheDir set, their nodes (public values) are also kept on disk,
++// so a restarted process does not have to recompute a tree it still needs.
++type HSSKey struct {
++	top    *PrivateKey
++	botLT  uint32
++	ot     uint32
++	seed   []byte
++	I      [16]byte
++	hb     uint
++	Cached int    // bottom trees kept in memory (default 2)
++	Dir    string // optional directory for bottom-tree node files
++
++	mu     sync.Mutex
++	trees  map[uint32]*PrivateKey
++	order  []uint32
++	topSig map[uint32][]byte
++	// Generated counts bottom trees computed (not loaded from Dir).
++	Generated int
++}
++
++func derive(n int, seed []byte, label string, t uint32) []byte {
++	s := sha256.New()
++	s.Write([]byte("hbs-hss/" + label))
++	s.Write(u32(t))
++	s.Write(seed)
++	return s.Sum(nil)[:n]
++}
++
++// NewHSSKey derives a two-level key from seed and I and computes the top tree.
++func NewHSSKey(topLT, botLT, ot uint32, seed []byte, I [16]byte) (*HSSKey, error) {
++	Lb, ok := lmsTable[botLT]
++	if !ok {
++		return nil, errors.New("hbs: unsupported bottom tree type")
++	}
++	Lt, ok := lmsTable[topLT]
++	if !ok || Lt.h+Lb.h > 32 {
++		return nil, errors.New("hbs: unsupported top tree type")
++	}
++	top, err := NewPrivateKey(topLT, ot, derive(32, seed, "top", 0), I)
++	if err != nil {
++		return nil, err
++	}
++	return &HSSKey{top: top, botLT: botLT, ot: ot, seed: append([]byte(nil), seed...), I: I, hb: uint(Lb.h),
++		Cached: 2, trees: map[uint32]*PrivateKey{}, topSig: map[uint32][]byte{}}, nil
++}
++
++func (k *HSSKey) Alg() byte { return AlgCosignatureHSS }
++
++// Leaves is the total number of one-time keys (at most 2^32 - 1 are addressable).
++func (k *HSSKey) Leaves() uint32 {
++	n := uint64(k.top.Leaves()) << k.hb
++	if n > 1<<32-1 {
++		return 1<<32 - 1
++	}
++	return uint32(n)
++}
++
++// PublicKey returns u32(L = 2) || the top tree's LMS public key.
++func (k *HSSKey) PublicKey() []byte { return append(u32(2), k.top.PublicKey()...) }
++
++func (k *HSSKey) nodeFile(t uint32) string {
++	return filepath.Join(k.Dir, fmt.Sprintf("bottom-%08d.nodes", t))
++}
++
++// bottom returns bottom tree t, from memory, from Dir, or computed.
++func (k *HSSKey) bottom(t uint32) (*PrivateKey, error) {
++	k.mu.Lock()
++	defer k.mu.Unlock()
++	if b, ok := k.trees[t]; ok {
++		return b, nil
++	}
++	var I [16]byte
++	copy(I[:], derive(16, k.seed, "bottom-id", t))
++	seed := derive(32, k.seed, "bottom-seed", t)
++	var b *PrivateKey
++	if k.Dir != "" {
++		if raw, err := os.ReadFile(k.nodeFile(t)); err == nil {
++			b = privateKeyFromNodes(k.botLT, k.ot, seed, I, raw)
++		}
++	}
++	if b == nil {
++		var err error
++		if b, err = NewPrivateKey(k.botLT, k.ot, seed, I); err != nil {
++			return nil, err
++		}
++		k.Generated++
++		if k.Dir != "" {
++			tmp := k.nodeFile(t) + ".tmp"
++			if err := os.WriteFile(tmp, b.nodes(), 0o600); err == nil {
++				os.Rename(tmp, k.nodeFile(t))
++			}
++		}
++	}
++	k.trees[t] = b
++	k.order = append(k.order, t)
++	for len(k.order) > max(k.Cached, 1) {
++		delete(k.trees, k.order[0])
++		k.order = k.order[1:]
++	}
++	return b, nil
++}
++
++// Prepare makes bottom tree t available, so that the first signature from it
++// does not wait for its computation.
++func (k *HSSKey) Prepare(t uint32) error { _, err := k.bottom(t); return err }
++
++// ErrRootMismatch reports that a bottom tree's root differs from the root that
++// its top-tree leaf has already signed: a computational fault or a damaged
++// node file. Signing it would use the top leaf's one-time key a second time.
++var ErrRootMismatch = errors.New("hbs: bottom tree root differs from the root already certified")
++
++func (k *HSSKey) certFile(t uint32) string {
++	return filepath.Join(k.Dir, fmt.Sprintf("bottom-%08d.cert", t))
++}
++
++// certify returns the top-tree signature over bottom tree t's public key. The
++// first signature is recorded, in memory and in Dir, and every later use
++// compares the public key with the recorded one before anything is signed, so
++// that top leaf t signs one value only, also when a tree is recomputed wrongly.
++func (k *HSSKey) certify(t uint32, pub []byte) ([]byte, error) {
++	k.mu.Lock()
++	defer k.mu.Unlock()
++	if c, ok := k.topSig[t]; ok {
++		if !bytes.Equal(c[:len(pub)], pub) {
++			return nil, ErrRootMismatch
++		}
++		return c[len(pub):], nil
++	}
++	if k.Dir != "" {
++		if c, err := os.ReadFile(k.certFile(t)); err == nil && len(c) > len(pub) {
++			if !bytes.Equal(c[:len(pub)], pub) {
++				return nil, ErrRootMismatch
++			}
++			k.topSig[t] = c
++			return c[len(pub):], nil
++		}
++	}
++	s0, err := k.top.SignAt(t, pub)
++	if err != nil {
++		return nil, err
++	}
++	c := append(append([]byte(nil), pub...), s0...)
++	if k.Dir != "" {
++		tmp := k.certFile(t) + ".tmp"
++		if err := os.WriteFile(tmp, c, 0o600); err != nil {
++			return nil, err
++		}
++		if err := os.Rename(tmp, k.certFile(t)); err != nil {
++			return nil, err
++		}
++	}
++	k.topSig[t] = c
++	return s0, nil
++}
++
++// SignAt signs msg with leaf Q. The top-tree signature over the bottom tree's
++// public key is the same every time, so that top leaf signs one message only.
++func (k *HSSKey) SignAt(Q uint32, msg []byte) ([]byte, error) {
++	if Q >= k.Leaves() {
++		return nil, errors.New("hbs: leaf index out of range")
++	}
++	t, q := Q>>k.hb, Q&(1<<k.hb-1)
++	b, err := k.bottom(t)
++	if err != nil {
++		return nil, err
++	}
++	pub := b.PublicKey()
++	s0, err := k.certify(t, pub)
++	if err != nil {
++		return nil, err
++	}
++	s1, err := b.SignAt(q, msg)
++	if err != nil {
++		return nil, err
++	}
++	sig := make([]byte, 0, 4+len(s0)+len(pub)+len(s1))
++	sig = append(sig, u32(1)...)
++	sig = append(sig, s0...)
++	sig = append(sig, pub...)
++	return append(sig, s1...), nil
++}
++
++func lmsSigLen(lt, ot uint32) (int, bool) {
++	L, ok1 := lmsTable[lt]
++	o, ok2 := otsTable[ot]
++	if !ok1 || !ok2 || L.m != o.n {
++		return 0, false
++	}
++	return 4 + 4 + o.n + o.p*o.n + 4 + L.h*L.m, true
++}
++
++// splitHSS splits a two-level signature into the top signature, the bottom
++// public key and the bottom signature, given the top tree's public key.
++func splitHSS(topPub, sig []byte) (s0, pub1, s1 []byte, ok bool) {
++	if len(topPub) < 8 || len(sig) < 4 || binary.BigEndian.Uint32(sig) != 1 {
++		return
++	}
++	n0, ok0 := lmsSigLen(binary.BigEndian.Uint32(topPub), binary.BigEndian.Uint32(topPub[4:]))
++	if !ok0 || len(sig) < 4+n0+8 {
++		return
++	}
++	s0 = sig[4 : 4+n0]
++	rest := sig[4+n0:]
++	L, okL := lmsTable[binary.BigEndian.Uint32(rest)]
++	if !okL || len(rest) < 24+L.m {
++		return
++	}
++	return s0, rest[:24+L.m], rest[24+L.m:], true
++}
++
++// VerifyHSS checks a two-level signature against a public key from HSSKey.PublicKey.
++func VerifyHSS(pub, msg, sig []byte) bool {
++	if len(pub) < 4 || binary.BigEndian.Uint32(pub) != 2 {
++		return false
++	}
++	s0, pub1, s1, ok := splitHSS(pub[4:], sig)
++	return ok && Verify(pub[4:], pub1, s0) && Verify(pub1, msg, s1)
++}
++
++// LeafOf returns the leaf that made a signature of the given type. For HSS the
++// leaf is read without the public key, from the type codes in the signature.
++func LeafOf(alg byte, sig []byte) (uint32, error) {
++	if alg != AlgCosignatureHSS {
++		return SignatureLeaf(sig)
++	}
++	if len(sig) < 12 {
++		return 0, errors.New("hbs: short signature")
++	}
++	// u32 Nspk || top signature (u32 q, u32 ots type, C, y, u32 lms type, path) || bottom public key || ...
++	q0 := binary.BigEndian.Uint32(sig[4:])
++	o, ok := otsTable[binary.BigEndian.Uint32(sig[8:])]
++	if !ok {
++		return 0, errors.New("hbs: unknown LM-OTS type")
++	}
++	off := 4 + 8 + o.n + o.p*o.n
++	if len(sig) < off+4 {
++		return 0, errors.New("hbs: short signature")
++	}
++	Lt, ok := lmsTable[binary.BigEndian.Uint32(sig[off:])]
++	if !ok {
++		return 0, errors.New("hbs: unknown LMS type")
++	}
++	off += 4 + Lt.h*Lt.m
++	if len(sig) < off+4 {
++		return 0, errors.New("hbs: short signature")
++	}
++	Lb, ok := lmsTable[binary.BigEndian.Uint32(sig[off:])]
++	if !ok || len(sig) < off+24+Lb.m+4 {
++		return 0, errors.New("hbs: bad bottom public key")
++	}
++	q1 := binary.BigEndian.Uint32(sig[off+24+Lb.m:])
++	return q0<<uint(Lb.h) | q1, nil
++}
++
++// nodes serializes the tree's nodes 1..2^(h+1)-1.
++func (k *PrivateKey) nodes() []byte {
++	out := make([]byte, 0, (len(k.tree)-1)*k.L.m)
++	for _, n := range k.tree[1:] {
++		out = append(out, n...)
++	}
++	return out
++}
++
++// privateKeyFromNodes rebuilds a key from stored nodes, or returns nil if the
++// data does not fit. A corrupted file can only make signatures that fail to
++// verify: the nodes are public values and carry no signing state.
++func privateKeyFromNodes(lt, ot uint32, seed []byte, I [16]byte, raw []byte) *PrivateKey {
++	L, O := lmsTable[lt], otsTable[ot]
++	N := 1 << L.h
++	if len(raw) != (2*N-1)*L.m {
++		return nil
++	}
++	k := &PrivateKey{lt: lt, ot: ot, L: L, O: O, I: I, seed: append([]byte(nil), seed[:O.n]...)}
++	k.tree = make([][]byte, 2*N)
++	for r := 1; r < 2*N; r++ {
++		k.tree[r] = raw[(r-1)*L.m : r*L.m]
++	}
++	// Spot-check: the root must follow from its children.
++	if string(h(L.m, I[:], u32(1), dINTR, k.tree[2], k.tree[3])) != string(k.tree[1]) {
++		return nil
++	}
++	return k
++}
+diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
+new file mode 100644
+index 0000000..6d667fc
+--- /dev/null
++++ b/internal/hbs/hss_test.go
+@@ -0,0 +1,119 @@
++package hbs
++
++import (
++	"bytes"
++	"os"
++	"testing"
++)
++
++func TestHSS(t *testing.T) {
++	var I [16]byte
++	seed := bytes.Repeat([]byte{7}, 32)
++	dir := t.TempDir()
++	k, err := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++	if err != nil {
++		t.Fatal(err)
++	}
++	k.Dir = dir
++	if k.Leaves() != 1024 {
++		t.Fatalf("leaves %d", k.Leaves())
++	}
++	pub := k.PublicKey()
++	msg := []byte("checkpoint")
++	// Leaves in four bottom trees (0, 1, 21, 31), more than the two kept in
++	// memory; tree 0 is needed again after it was evicted.
++	for _, q := range []uint32{0, 31, 32, 700, 5, 1023} {
++		sig, err := k.SignAt(q, msg)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !VerifyHSS(pub, msg, sig) {
++			t.Fatalf("leaf %d: signature does not verify", q)
++		}
++		if got, err := LeafOf(k.Alg(), sig); err != nil || got != q {
++			t.Fatalf("leaf %d: LeafOf = %d, %v", q, got, err)
++		}
++		if VerifyHSS(pub, []byte("other"), sig) {
++			t.Fatal("verifies for another message")
++		}
++		for _, i := range []int{5, len(sig) / 2, len(sig) - 1} {
++			bad := append([]byte(nil), sig...)
++			bad[i] ^= 1
++			if VerifyHSS(pub, msg, bad) {
++				t.Fatalf("tampered byte %d verifies", i)
++			}
++		}
++	}
++	if _, err := k.SignAt(1024, msg); err == nil {
++		t.Fatal("leaf past the end accepted")
++	}
++	// Bottom tree 0 was evicted and came back from its node file, not recomputed.
++	if k.Generated != 4 {
++		t.Fatalf("bottom trees computed: %d, want 4", k.Generated)
++	}
++	// A new process with the same seed and directory makes the same signatures
++	// without recomputing trees.
++	k2, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++	k2.Dir = dir
++	a, _ := k.SignAt(700, msg)
++	b, _ := k2.SignAt(700, msg)
++	if !bytes.Equal(a, b) || k2.Generated != 0 {
++		t.Fatalf("restart: equal=%v generated=%d", bytes.Equal(a, b), k2.Generated)
++	}
++	// A damaged node file changes the bottom tree's root. The top leaf has
++	// already signed the true root, so the key must refuse instead of signing
++	// a second value with it.
++	raw, err := os.ReadFile(k.nodeFile(21))
++	if err != nil {
++		t.Fatal(err)
++	}
++	L := lmsTable[LMS_SHA256_M24_H5]
++	fake := h(L.m, derive(16, seed, "bottom-id", 21), u32(1), dINTR, raw[L.m:2*L.m], raw[3*L.m:4*L.m]) // passes the loader's spot check
++	copy(raw[:L.m], fake)
++	copy(raw[2*L.m:3*L.m], raw[3*L.m:4*L.m])
++	if err := os.WriteFile(k.nodeFile(21), raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	k3, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++	k3.Dir = dir
++	if _, err := k3.SignAt(700, msg); err != ErrRootMismatch {
++		t.Fatalf("damaged bottom tree: err = %v, want ErrRootMismatch", err)
++	}
++	if _, err := k3.SignAt(5, msg); err != nil {
++		t.Fatalf("undamaged tree after a mismatch: %v", err)
++	}
++}
++
++// faultyKey flips a bit in every signature, as a computational fault would.
++type faultyKey struct{ Key }
++
++func (f faultyKey) SignAt(q uint32, msg []byte) ([]byte, error) {
++	sig, err := f.Key.SignAt(q, msg)
++	if err == nil {
++		sig[len(sig)/2] ^= 4
++	}
++	return sig, err
++}
++
++func TestVerifyBeforeRelease(t *testing.T) {
++	var I [16]byte
++	k, err := NewPrivateKey(LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W4, bytes.Repeat([]byte{9}, 32), I)
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg := []byte("example.com/log\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")
++	good := NewCosigner("witness.example", k)
++	good.VerifyBeforeRelease = true
++	sig, err := good.Armed(3).Sign(msg)
++	if err != nil || !good.Verifier().Verify(msg, sig) {
++		t.Fatalf("sound key: %v", err)
++	}
++	bad := NewCosigner("witness.example", faultyKey{k})
++	if sig, err := bad.Armed(4).Sign(msg); err != nil || bad.Verifier().Verify(msg, sig) {
++		t.Fatal("without the check a faulty signature should be returned as is")
++	}
++	bad.VerifyBeforeRelease = true
++	if _, err := bad.Armed(5).Sign(msg); err == nil {
++		t.Fatal("faulty signature released")
++	}
++}
+diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
+new file mode 100644
+index 0000000..10553e4
+--- /dev/null
++++ b/internal/hbs/lms.go
+@@ -0,0 +1,245 @@
++// Package hbs implements single-tree LMS (RFC 8554, with the SHA-256/192
++// parameter sets of NIST SP 800-208) for a research prototype of a witness
++// that cosigns with a stateful hash-based signature.
++//
++// The private key keeps the whole Merkle tree in memory, so signing costs one
++// LM-OTS signature. The package holds NO signing state: the caller chooses the
++// leaf for every signature (SignAt). Making sure that a leaf is never used for
++// two different messages is the caller's job.
++package hbs
++
++import (
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"runtime"
++	"sync"
++)
++
++type otsParams struct{ n, p, w, ls int }
++type lmsParams struct{ m, h int }
++
++var otsTable = map[uint32]otsParams{
++	1: {32, 265, 1, 7}, 2: {32, 133, 2, 6}, 3: {32, 67, 4, 4}, 4: {32, 34, 8, 0},
++	5: {24, 200, 1, 8}, 6: {24, 101, 2, 6}, 7: {24, 51, 4, 4}, 8: {24, 26, 8, 0},
++}
++var lmsTable = map[uint32]lmsParams{
++	5: {32, 5}, 6: {32, 10}, 7: {32, 15}, 8: {32, 20}, 9: {32, 25},
++	10: {24, 5}, 11: {24, 10}, 12: {24, 15}, 13: {24, 20}, 14: {24, 25},
++}
++
++// Common type codes.
++const (
++	LMS_SHA256_M24_H5   uint32 = 10
++	LMS_SHA256_M24_H10  uint32 = 11
++	LMS_SHA256_M24_H15  uint32 = 12
++	LMS_SHA256_M24_H20  uint32 = 13
++	LMS_SHA256_M24_H25  uint32 = 14
++	LMOTS_SHA256_N24_W4 uint32 = 7
++	LMOTS_SHA256_N24_W8 uint32 = 8
++)
++
++var (
++	dPBLC = []byte{0x80, 0x80}
++	dMESG = []byte{0x81, 0x81}
++	dLEAF = []byte{0x82, 0x82}
++	dINTR = []byte{0x83, 0x83}
++)
++
++func u32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
++
++func h(n int, parts ...[]byte) []byte {
++	s := sha256.New()
++	for _, p := range parts {
++		s.Write(p)
++	}
++	return s.Sum(nil)[:n]
++}
++
++func coef(S []byte, i, w int) int {
++	return int(S[(i*w)/8]>>(8-(w*(i%(8/w))+w))) & ((1 << w) - 1)
++}
++
++func cksm(Q []byte, o otsParams) []byte {
++	var s uint32
++	for i := 0; i < o.n*8/o.w; i++ {
++		s += uint32((1<<o.w)-1) - uint32(coef(Q, i, o.w))
++	}
++	s <<= o.ls
++	return []byte{byte(s >> 8), byte(s)}
++}
++
++// chain applies the LM-OTS chaining function for j in [from, to).
++func chain(I []byte, q uint32, i int, from, to int, tmp []byte, n int) []byte {
++	buf := make([]byte, 0, 23+n)
++	buf = append(buf, I...)
++	buf = binary.BigEndian.AppendUint32(buf, q)
++	buf = binary.BigEndian.AppendUint16(buf, uint16(i))
++	buf = append(buf, 0)
++	base := len(buf)
++	t := append([]byte(nil), tmp...)
++	for j := from; j < to; j++ {
++		buf = buf[:base]
++		buf[base-1] = byte(j)
++		buf = append(buf, t...)
++		sum := sha256.Sum256(buf)
++		t = sum[:n]
++	}
++	return t
++}
++
++// PrivateKey is a single-tree LMS key with its tree cached in memory.
++type PrivateKey struct {
++	lt, ot uint32
++	L      lmsParams
++	O      otsParams
++	I      [16]byte
++	seed   []byte
++	tree   [][]byte // tree[r] for r in [1, 2^(h+1))
++}
++
++func (k *PrivateKey) xpriv(q uint32, i int) []byte {
++	return h(k.O.n, k.I[:], u32(q), []byte{byte(i >> 8), byte(i)}, []byte{0xff}, k.seed)
++}
++
++func (k *PrivateKey) otsPub(q uint32) []byte {
++	s := sha256.New()
++	s.Write(k.I[:])
++	s.Write(u32(q))
++	s.Write(dPBLC)
++	for i := 0; i < k.O.p; i++ {
++		s.Write(chain(k.I[:], q, i, 0, (1<<k.O.w)-1, k.xpriv(q, i), k.O.n))
++	}
++	return s.Sum(nil)[:k.O.n]
++}
++
++// NewPrivateKey derives a key deterministically from seed and I and computes
++// the whole tree, using all CPUs.
++func NewPrivateKey(lt, ot uint32, seed []byte, I [16]byte) (*PrivateKey, error) {
++	L, ok1 := lmsTable[lt]
++	O, ok2 := otsTable[ot]
++	if !ok1 || !ok2 || L.m != O.n {
++		return nil, errors.New("hbs: unsupported or mismatched parameter set")
++	}
++	if len(seed) < O.n {
++		return nil, errors.New("hbs: seed too short")
++	}
++	k := &PrivateKey{lt: lt, ot: ot, L: L, O: O, I: I, seed: append([]byte(nil), seed[:O.n]...)}
++	N := uint32(1) << L.h
++	k.tree = make([][]byte, 2*N)
++	var wg sync.WaitGroup
++	workers := runtime.NumCPU()
++	for wk := 0; wk < workers; wk++ {
++		wg.Add(1)
++		go func(wk int) {
++			defer wg.Done()
++			for q := uint32(wk); q < N; q += uint32(workers) {
++				K := k.otsPub(q)
++				k.tree[N+q] = h(L.m, k.I[:], u32(N+q), dLEAF, K)
++			}
++		}(wk)
++	}
++	wg.Wait()
++	for r := N - 1; r >= 1; r-- {
++		k.tree[r] = h(L.m, k.I[:], u32(r), dINTR, k.tree[2*r], k.tree[2*r+1])
++	}
++	return k, nil
++}
++
++// Leaves is the number of one-time keys in the tree.
++func (k *PrivateKey) Leaves() uint32 { return uint32(1) << k.L.h }
++
++// PublicKey returns u32(lms type) || u32(ots type) || I || root.
++func (k *PrivateKey) PublicKey() []byte {
++	pub := append(u32(k.lt), u32(k.ot)...)
++	pub = append(pub, k.I[:]...)
++	return append(pub, k.tree[1]...)
++}
++
++// SignatureSize is the length of every signature made with this key.
++func (k *PrivateKey) SignatureSize() int {
++	return 4 + 4 + k.O.n + k.O.p*k.O.n + 4 + k.L.h*k.L.m
++}
++
++// SignAt signs msg with leaf q. The caller must never reuse q for another message.
++func (k *PrivateKey) SignAt(q uint32, msg []byte) ([]byte, error) {
++	if q >= k.Leaves() {
++		return nil, errors.New("hbs: leaf index out of range")
++	}
++	o := k.O
++	C := h(o.n, k.I[:], u32(q), []byte{0xff, 0xfd, 0xff}, k.seed)
++	V := h(o.n, k.I[:], u32(q), dMESG, C, msg)
++	V = append(V, cksm(V, o)...)
++	sig := make([]byte, 0, k.SignatureSize())
++	sig = append(sig, u32(q)...)
++	sig = append(sig, u32(k.ot)...)
++	sig = append(sig, C...)
++	for i := 0; i < o.p; i++ {
++		sig = append(sig, chain(k.I[:], q, i, 0, coef(V, i, o.w), k.xpriv(q, i), o.n)...)
++	}
++	sig = append(sig, u32(k.lt)...)
++	node := (uint32(1) << k.L.h) + q
++	for i := 0; i < k.L.h; i++ {
++		sig = append(sig, k.tree[node^1]...)
++		node >>= 1
++	}
++	return sig, nil
++}
++
++// SignatureLeaf returns the leaf index q encoded in an LMS signature.
++func SignatureLeaf(sig []byte) (uint32, error) {
++	if len(sig) < 4 {
++		return 0, errors.New("hbs: short signature")
++	}
++	return binary.BigEndian.Uint32(sig), nil
++}
++
++// Verify checks an LMS signature against a public key from PublicKey.
++func Verify(pub, msg, sig []byte) bool {
++	if len(pub) < 24 {
++		return false
++	}
++	lt, ot := binary.BigEndian.Uint32(pub), binary.BigEndian.Uint32(pub[4:])
++	L, ok1 := lmsTable[lt]
++	o, ok2 := otsTable[ot]
++	if !ok1 || !ok2 || L.m != o.n || len(pub) != 24+L.m {
++		return false
++	}
++	I, root := pub[8:24], pub[24:]
++	if len(sig) != 4+4+o.n+o.p*o.n+4+L.h*L.m {
++		return false
++	}
++	q := binary.BigEndian.Uint32(sig)
++	if binary.BigEndian.Uint32(sig[4:]) != ot || q >= uint32(1)<<L.h {
++		return false
++	}
++	C := sig[8 : 8+o.n]
++	y := sig[8+o.n : 8+o.n+o.p*o.n]
++	rest := sig[8+o.n+o.p*o.n:]
++	if binary.BigEndian.Uint32(rest) != lt {
++		return false
++	}
++	path := rest[4:]
++	V := h(o.n, I, u32(q), dMESG, C, msg)
++	V = append(V, cksm(V, o)...)
++	s := sha256.New()
++	s.Write(I)
++	s.Write(u32(q))
++	s.Write(dPBLC)
++	for i := 0; i < o.p; i++ {
++		s.Write(chain(I, q, i, coef(V, i, o.w), (1<<o.w)-1, y[i*o.n:(i+1)*o.n], o.n))
++	}
++	Kc := s.Sum(nil)[:o.n]
++	node := (uint32(1) << L.h) + q
++	tmp := h(L.m, I, u32(node), dLEAF, Kc)
++	for i := 0; i < L.h; i++ {
++		p := path[i*L.m : (i+1)*L.m]
++		if node&1 == 1 {
++			tmp = h(L.m, I, u32(node>>1), dINTR, p, tmp)
++		} else {
++			tmp = h(L.m, I, u32(node>>1), dINTR, tmp, p)
++		}
++		node >>= 1
++	}
++	return string(tmp) == string(root)
++}
+diff --git a/internal/hbs/tall_test.go b/internal/hbs/tall_test.go
+new file mode 100644
+index 0000000..75cb5fc
+--- /dev/null
++++ b/internal/hbs/tall_test.go
+@@ -0,0 +1,61 @@
++package hbs
++
++import (
++	"crypto/rand"
++	"encoding/json"
++	"os"
++	"testing"
++	"time"
++)
++
++// TestTallTree builds the single LMS tree of height 25, the largest that
++// RFC 8554 defines, and reports how long key generation takes. It needs
++// about 4 GB of memory and half an hour on two cores, so it only runs with
++// LMS_H25=1 (LMS_H25_W=8 selects w = 8).
++func TestTallTree(t *testing.T) {
++	if os.Getenv("LMS_H25") == "" {
++		t.Skip("set LMS_H25=1")
++	}
++	ot := uint32(LMOTS_SHA256_N24_W4)
++	w := 4
++	if os.Getenv("LMS_H25_W") == "8" {
++		ot, w = LMOTS_SHA256_N24_W8, 8
++	}
++	var I [16]byte
++	rand.Read(I[:])
++	seed := make([]byte, 32)
++	rand.Read(seed)
++	t0 := time.Now()
++	k, err := NewPrivateKey(LMS_SHA256_M24_H25, ot, seed, I)
++	if err != nil {
++		t.Fatal(err)
++	}
++	gen := time.Since(t0).Seconds()
++	msg := []byte("checkpoint")
++	var signNs, verifyNs int64
++	const n = 200
++	var size int
++	for i := 0; i < n; i++ {
++		q := uint32(i) * (k.Leaves() / n)
++		if i == n-1 {
++			q = k.Leaves() - 1
++		}
++		t1 := time.Now()
++		sig, err := k.SignAt(q, msg)
++		if err != nil {
++			t.Fatal(err)
++		}
++		signNs += time.Since(t1).Nanoseconds()
++		t2 := time.Now()
++		ok := Verify(k.PublicKey(), msg, sig)
++		verifyNs += time.Since(t2).Nanoseconds()
++		if !ok || Verify(k.PublicKey(), []byte("other"), sig) {
++			t.Fatalf("leaf %d: verification wrong", q)
++		}
++		size = len(sig)
++	}
++	json.NewEncoder(os.Stdout).Encode(map[string]any{
++		"height": 25, "w": w, "keygen_s": gen, "sig_bytes": size, "pub_bytes": len(k.PublicKey()),
++		"sign_us": float64(signNs) / n / 1e3, "verify_us": float64(verifyNs) / n / 1e3, "leaves": k.Leaves(),
++	})
++}
+diff --git a/internal/witness/lms.go b/internal/witness/lms.go
+new file mode 100644
+index 0000000..20b7fb4
+--- /dev/null
++++ b/internal/witness/lms.go
+@@ -0,0 +1,170 @@
++package witness
++
++// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
++
++import (
++	"encoding/binary"
++	"hash/fnv"
++	"sync/atomic"
++	"time"
++
++	"filippo.io/sunlight/internal/hbs"
++	"golang.org/x/mod/sumdb/tlog"
++)
++
++var (
++	errLMSRateLimited = fmtErrorf("LMS cosigning rate limit for this log")
++	errLMSExhausted   = fmtErrorf("internal error: LMS key exhausted")
++)
++
++// testingOnlyAfterSign, if not nil, runs after the cosignatures are computed
++// and before the compare-and-swap; returning an error aborts the request as if
++// the process had crashed at that point (the signature is never released).
++var testingOnlyAfterSign func(origin string) error
++
++type lmsStats struct {
++	signed, reused, rateLimited, allocs atomic.Int64
++	anchored, anchorSkipped             atomic.Int64
++	// onRelease, if set (tests), observes every LMS cosignature that the
++	// witness committed and can therefore release.
++	onRelease func(origin string, leaf uint32, signedNote []byte)
++}
++
++// LMSStats reports how many LMS cosignatures were made, reused and refused,
++// and how many leaf blocks were allocated.
++func (w *Witness) LMSStats() (signed, reused, rateLimited, allocs int64) {
++	return w.lms.signed.Load(), w.lms.reused.Load(), w.lms.rateLimited.Load(), w.lms.allocs.Load()
++}
++
++func (w *Witness) allocLMSBlock() (uint32, error) {
++	start, err := w.c.LMSAllocator.Alloc()
++	if err != nil {
++		return 0, errLMSExhausted
++	}
++	w.lms.allocs.Add(1)
++	return start, nil
++}
++
++// prepareLMSLocked decides how the LMS cosignature for a new checkpoint is
++// produced. It returns either a stored cosignature line to carry over (when
++// the tree did not grow and LMSIdempotent is set), or a signer armed with the
++// leaf chosen by the configured policy. It must be called with l.mu held.
++func (w *Witness) prepareLMSLocked(l *logState, stored []byte, knownN int64, knownHash tlog.Hash,
++	newSize int64, newHash tlog.Hash) ([]byte, *hbs.ArmedSigner, error) {
++
++	name, kh := w.s3.Name(), w.s3.KeyHash()
++	// The stored LMS cosignature carries the time it was made, so both rules
++	// below survive restarts and hold across replicas that share the store.
++	now := w.s3.Now()
++	cs, line, found := hbs.FindCosignature(stored, name, kh)
++	var age time.Duration
++	if found {
++		age = now.Sub(time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0))
++	}
++	if w.c.LMSIdempotent && found && newSize == knownN && newHash == knownHash &&
++		(w.c.LMSMaxReuseAge == 0 || age < w.c.LMSMaxReuseAge) {
++		return line, nil, nil
++	}
++	if w.c.LMSMinInterval > 0 && found && age < w.c.LMSMinInterval {
++		w.lms.rateLimited.Add(1)
++		return nil, nil, errLMSRateLimited
++	}
++
++	var q uint32
++	switch w.c.LMSPolicy {
++	case "cas":
++		// The leaf is committed by the same compare-and-swap as the
++		// checkpoint: it is the one after the leaf in the stored cosignature.
++		bs := w.c.LMSAllocator.BlockSize()
++		if last, ok := w.s3.LastLeaf(stored); ok && (last+1)%bs != 0 {
++			q = last + 1
++		} else {
++			start, err := w.allocLMSBlock()
++			if err != nil {
++				return nil, nil, err
++			}
++			q = start
++		}
++	case "reserve":
++		var err error
++		if q, err = w.reserveLeafLocked(l); err != nil {
++			return nil, nil, err
++		}
++	case "local":
++		// Baseline: a per-process counter over a fixed sector per log,
++		// persisted before signing.
++		st := w.c.LMSLocal
++		st.mu.Lock()
++		v, ok := st.Next[l.origin]
++		if !ok {
++			h := fnv.New32a()
++			h.Write([]byte(l.origin))
++			sectors := w.s3.Key().Leaves() / w.c.LMSSector
++			v = (h.Sum32() % sectors) * w.c.LMSSector
++		}
++		st.Next[l.origin] = v + 1
++		st.mu.Unlock()
++		q = v
++	}
++	if q >= w.s3.Key().Leaves() {
++		return nil, nil, errLMSExhausted
++	}
++	return nil, w.s3.Armed(q), nil
++}
++
++// reserveLeafLocked takes the next leaf of the block this process holds for
++// the log, or of a new block. Each process signs for each log only from blocks
++// it allocated itself, from an allocator that a restore cannot roll back.
++func (w *Witness) reserveLeafLocked(l *logState) (uint32, error) {
++	if l.lmsNext >= l.lmsEnd {
++		start, err := w.allocLMSBlock()
++		if err != nil {
++			return 0, err
++		}
++		l.lmsNext, l.lmsEnd = int64(start), int64(start)+int64(w.c.LMSAllocator.BlockSize())
++	}
++	q := uint32(l.lmsNext)
++	l.lmsNext++
++	return q, nil
++}
++
++// AnchorStats reports how many checkpoints of anchor-mode logs got a
++// hash-based cosignature and how many did not.
++func (w *Witness) AnchorStats() (anchored, skipped int64) {
++	return w.lms.anchored.Load(), w.lms.anchorSkipped.Load()
++}
++
++// prepareAnchorLocked is prepareLMSLocked for a log in anchor mode: it arms a
++// signer at most once per LMSAnchorInterval and otherwise returns nothing, so
++// that the checkpoint is cosigned without a hash-based cosignature. The time of
++// the last anchor is kept in memory, and read from the stored checkpoint when
++// that happens to be an anchor; a restarted process may therefore anchor once
++// sooner than the interval, which costs one leaf per log and restart at most.
++func (w *Witness) prepareAnchorLocked(l *logState, stored []byte, knownN int64, knownHash tlog.Hash,
++	newSize int64, newHash tlog.Hash) ([]byte, *hbs.ArmedSigner, error) {
++
++	now := w.s3.Now()
++	cs, line, found := hbs.FindCosignature(stored, w.s3.Name(), w.s3.KeyHash())
++	last := l.lmsAnchorLast
++	if found {
++		if t := time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0); t.After(last) {
++			last = t
++		}
++		if newSize == knownN && newHash == knownHash && w.c.LMSIdempotent &&
++			(w.c.LMSMaxReuseAge == 0 || now.Sub(last) < w.c.LMSMaxReuseAge) {
++			return line, nil, nil
++		}
++	}
++	if !last.IsZero() && now.Sub(last) < w.c.LMSAnchorInterval {
++		w.lms.anchorSkipped.Add(1)
++		return nil, nil, nil
++	}
++	q, err := w.reserveLeafLocked(l)
++	if err != nil {
++		return nil, nil, err
++	}
++	if q >= w.s3.Key().Leaves() {
++		return nil, nil, errLMSExhausted
++	}
++	return nil, w.s3.Armed(q), nil
++}
+diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
+new file mode 100644
+index 0000000..1543d29
+--- /dev/null
++++ b/internal/witness/lms_test.go
+@@ -0,0 +1,1098 @@
++package witness
++
++import (
++	"bytes"
++	"cmp"
++	"context"
++	"crawshaw.io/sqlite"
++	"crawshaw.io/sqlite/sqlitex"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/rand"
++	"encoding/json"
++	"errors"
++	"filippo.io/sunlight/internal/ctlog"
++	"fmt"
++	"log/slog"
++	mrand "math/rand/v2"
++	"net/http"
++	"os"
++	"path/filepath"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"filippo.io/sunlight/internal/hbs"
++	"filippo.io/torchwood"
++	"golang.org/x/mod/sumdb/note"
++	"golang.org/x/mod/sumdb/tlog"
++)
++
++// ---- test LMS key (generated once per test binary) ----
++
++var (
++	testLMSMu   sync.Mutex
++	testLMSKeys = map[uint32]*hbs.PrivateKey{}
++)
++
++// lmsKey returns the test key (H=15, n=24, w=4); lmsKeyOTS any W.
++func lmsKey(t testing.TB) *hbs.PrivateKey { return lmsKeyOTS(t, hbs.LMOTS_SHA256_N24_W4) }
++
++func lmsKeyOTS(t testing.TB, ot uint32) *hbs.PrivateKey {
++	testLMSMu.Lock()
++	defer testLMSMu.Unlock()
++	if k, ok := testLMSKeys[ot]; ok {
++		return k
++	}
++	var I [16]byte
++	rand.Read(I[:])
++	seed := make([]byte, 32)
++	rand.Read(seed)
++	k, err := hbs.NewPrivateKey(hbs.LMS_SHA256_M24_H15, ot, seed, I)
++	if err != nil {
++		panic(err)
++	}
++	testLMSKeys[ot] = k
++	return k
++}
++
++var testHSSKeys = map[[3]uint32]*hbs.HSSKey{}
++
++// hssKey returns a cached two-level test key.
++func hssKey(t testing.TB, topLT, botLT, ot uint32) *hbs.HSSKey {
++	testLMSMu.Lock()
++	defer testLMSMu.Unlock()
++	id := [3]uint32{topLT, botLT, ot}
++	if k, ok := testHSSKeys[id]; ok {
++		return k
++	}
++	var I [16]byte
++	rand.Read(I[:])
++	seed := make([]byte, 32)
++	rand.Read(seed)
++	k, err := hbs.NewHSSKey(topLT, botLT, ot, seed, I)
++	if err != nil {
++		panic(err)
++	}
++	testHSSKeys[id] = k
++	return k
++}
++
++var testTallKeys = map[[2]uint32]*hbs.PrivateKey{}
++
++// tallKey returns a cached single-tree key of any height.
++func tallKey(t testing.TB, lt, ot uint32) *hbs.PrivateKey {
++	testLMSMu.Lock()
++	defer testLMSMu.Unlock()
++	id := [2]uint32{lt, ot}
++	if k, ok := testTallKeys[id]; ok {
++		return k
++	}
++	var I [16]byte
++	rand.Read(I[:])
++	seed := make([]byte, 32)
++	rand.Read(seed)
++	k, err := hbs.NewPrivateKey(lt, ot, seed, I)
++	if err != nil {
++		panic(err)
++	}
++	testTallKeys[id] = k
++	return k
++}
++
++// ---- a log that grows and produces consistency proofs ----
++
++type fakeLog struct {
++	origin string
++	signer note.Signer
++	vkey   string
++	hashes []tlog.Hash
++	n      int64
++}
++
++func newFakeLog(t testing.TB, origin string) *fakeLog {
++	skey, vkey, err := note.GenerateKey(rand.Reader, origin)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := note.NewSigner(skey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &fakeLog{origin: origin, signer: s, vkey: vkey}
++}
++
++func (f *fakeLog) reader() tlog.HashReader {
++	return tlog.HashReaderFunc(func(idx []int64) ([]tlog.Hash, error) {
++		out := make([]tlog.Hash, len(idx))
++		for i, x := range idx {
++			out[i] = f.hashes[x]
++		}
++		return out, nil
++	})
++}
++
++func (f *fakeLog) grow(k int) {
++	for i := 0; i < k; i++ {
++		h, err := tlog.StoredHashes(f.n, []byte(fmt.Sprintf("%s/%d", f.origin, f.n)), f.reader())
++		if err != nil {
++			panic(err)
++		}
++		f.hashes = append(f.hashes, h...)
++		f.n++
++	}
++}
++
++func (f *fakeLog) checkpoint() []byte {
++	var root tlog.Hash
++	if f.n == 0 {
++		root = emptyTreeHash
++	} else {
++		var err error
++		root, err = tlog.TreeHash(f.n, f.reader())
++		if err != nil {
++			panic(err)
++		}
++	}
++	signed, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
++		Origin: f.origin, Tree: tlog.Tree{N: f.n, Hash: root}}.String()}, f.signer)
++	if err != nil {
++		panic(err)
++	}
++	return signed
++}
++
++func (f *fakeLog) request(old int64) string {
++	var proof []string
++	if old != 0 && old != f.n {
++		p, err := tlog.ProveTree(f.n, old, f.reader())
++		if err != nil {
++			panic(err)
++		}
++		for _, h := range p {
++			proof = append(proof, h.String())
++		}
++	}
++	return request(old, proof, f.checkpoint())
++}
++
++// ---- witness construction for the experiments ----
++
++type lmsSetup struct {
++	policy     string
++	idempotent bool
++	minIntv    time.Duration
++	maxAge     time.Duration
++	lock       *memLockBackend
++	backend    *memBackend
++	alloc      *hbs.MemAllocator
++	ed         ed25519.PrivateKey
++	ml         *mldsa.PrivateKey
++	logs       []*fakeLog
++	key        hbs.Key
++	replace    bool
++	store      ctlog.LockBackend // overrides lock (latency runs on a durable store)
++	anchor     map[string]bool
++	anchorIntv time.Duration
++}
++
++// useKey switches the setup to another signing key.
++func (s *lmsSetup) useKey(k hbs.Key) {
++	s.key = k
++	s.alloc.Limit = k.Leaves()
++}
++
++func newLMSSetup(t testing.TB, policy string, logs []*fakeLog) *lmsSetup {
++	_, ed, _ := ed25519.GenerateKey(rand.Reader)
++	ml, err := mldsa.GenerateKey(mldsa.MLDSA44())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &lmsSetup{policy: policy, idempotent: true, lock: newMemLockBackend(), backend: newMemBackend(),
++		alloc: &hbs.MemAllocator{Size: 256, Limit: lmsKey(t).Leaves()}, ed: ed, ml: ml, logs: logs, key: lmsKey(t)}
++}
++
++// start launches one witness process; local is that process's own leaf file.
++func (s *lmsSetup) start(t testing.TB, local *LocalLeafStore, lmsOn bool) *Witness {
++	cfg := &Config{
++		Name: "example.com/witness", KeyEd25519: s.ed, KeyMLDSA44: s.ml,
++		Backend: s.backend, Lock: s.lock, Log: slog.New(slog.DiscardHandler),
++	}
++	if s.store != nil {
++		cfg.Lock = s.store
++	}
++	if lmsOn {
++		cfg.KeyLMS = s.key
++		cfg.LMSReplaceMLDSA = s.replace
++		cfg.LMSPolicy = s.policy
++		cfg.LMSAllocator = s.alloc
++		cfg.LMSLocal = local
++		cfg.LMSSector = 4096
++		cfg.LMSIdempotent = s.idempotent
++		cfg.LMSMinInterval = s.minIntv
++		cfg.LMSMaxReuseAge = s.maxAge
++		cfg.LMSAnchorLogs = s.anchor
++		cfg.LMSAnchorInterval = s.anchorIntv
++	}
++	w, err := NewWitness(context.Background(), cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var ls []Log
++	for _, l := range s.logs {
++		ls = append(ls, Log{Origin: l.origin, VKey: l.vkey})
++	}
++	if err := w.AddLogs(context.Background(), "test", ls); err != nil {
++		t.Fatal(err)
++	}
++	return w
++}
++
++func (s *lmsSetup) snapshot() map[[32]byte][]byte {
++	s.lock.mu.Lock()
++	defer s.lock.mu.Unlock()
++	m := make(map[[32]byte][]byte, len(s.lock.m))
++	for k, v := range s.lock.m {
++		m[k] = append([]byte(nil), v...)
++	}
++	return m
++}
++
++func (s *lmsSetup) restore(m map[[32]byte][]byte) {
++	s.lock.mu.Lock()
++	defer s.lock.mu.Unlock()
++	s.lock.m = m
++}
++
++// releaseOracle records every LMS cosignature a witness committed, and counts
++// leaves that were released with two different signatures (OTS reuse).
++type releaseOracle struct {
++	mu         sync.Mutex
++	byLeaf     map[uint32][]byte
++	violations int
++	verified   int
++	badSig     int
++	v          *hbs.Verifier
++}
++
++func (o *releaseOracle) hook(w *Witness) {
++	w.lms.onRelease = func(origin string, leaf uint32, signed []byte) {
++		cs, _, ok := hbs.FindCosignature(signed, w.s3.Name(), w.s3.KeyHash())
++		o.mu.Lock()
++		defer o.mu.Unlock()
++		if !ok {
++			o.badSig++
++			return
++		}
++		if _, err := note.Open(signed, note.VerifierList(o.v)); err != nil {
++			o.badSig++
++		} else {
++			o.verified++
++		}
++		lms := cs[8:]
++		if prev, ok := o.byLeaf[leaf]; ok && !bytes.Equal(prev, lms) {
++			o.violations++
++		}
++		o.byLeaf[leaf] = append([]byte(nil), lms...)
++	}
++}
++
++// ---- functional test (runs by default) ----
++
++func TestLMSCosignature(t *testing.T) {
++	l := newFakeLog(t, "example.com/lmslog")
++	s := newLMSSetup(t, "cas", []*fakeLog{l})
++	w := s.start(t, nil, true)
++	v := w.s3.Verifier()
++
++	leafOf := func(body string, cp []byte) uint32 {
++		full := append(append([]byte{}, cp...), body...)
++		if _, err := note.Open(full, note.VerifierList(v)); err != nil {
++			t.Fatalf("LMS cosignature does not verify: %v\n%s", err, full)
++		}
++		q, ok := w.s3.LastLeaf(full)
++		if !ok {
++			t.Fatal("no LMS cosignature in response")
++		}
++		return q
++	}
++	l.grow(3)
++	cp := l.checkpoint()
++	code, body := addCheckpoint(t, w, request(0, nil, cp))
++	if code != http.StatusOK {
++		t.Fatalf("got %d %q", code, body)
++	}
++	q0 := leafOf(body, cp)
++	l.grow(2)
++	cp = l.checkpoint()
++	code, body = addCheckpoint(t, w, l.request(3))
++	if code != http.StatusOK {
++		t.Fatalf("got %d %q", code, body)
++	}
++	if q1 := leafOf(body, cp); q1 != q0+1 {
++		t.Fatalf("leaf %d after %d", q1, q0)
++	}
++	// Same checkpoint again: the LMS cosignature is reused (M2), no new leaf.
++	code, body = addCheckpoint(t, w, l.request(5))
++	if code != http.StatusOK || leafOf(body, cp) != q0+1 {
++		t.Fatalf("idempotent re-cosign: got %d, leaf %d", code, leafOf(body, cp))
++	}
++	if signed, reused, _, _ := w.LMSStats(); signed != 2 || reused != 1 {
++		t.Fatalf("signed %d reused %d", signed, reused)
++	}
++	// A new witness process continues after the stored leaf (M1).
++	w2 := s.start(t, nil, true)
++	l.grow(1)
++	cp = l.checkpoint()
++	code, body = addCheckpoint(t, w2, l.request(5))
++	if code != http.StatusOK || leafOf(body, cp) != q0+2 {
++		t.Fatalf("after restart: got %d, leaf %d", code, leafOf(body, cp))
++	}
++	// Freshness window: a reused cosignature older than the window is replaced.
++	s.maxAge = time.Hour
++	w3 := s.start(t, nil, true)
++	cp = l.checkpoint()
++	if code, body = addCheckpoint(t, w3, l.request(6)); code != http.StatusOK || leafOf(body, cp) != q0+2 {
++		t.Fatalf("reuse inside the window: got %d", code)
++	}
++	later := func() time.Time { return time.Now().Add(2 * time.Hour) }
++	w3.s3.Now = later
++	if code, body = addCheckpoint(t, w3, l.request(6)); code != http.StatusOK || leafOf(body, cp) != q0+3 {
++		t.Fatalf("re-cosign after the window: got %d, leaf %d", code, leafOf(body, cp))
++	}
++	// Rate limit (M3), taken from the stored cosignature's time: it holds
++	// across a restart of the witness.
++	s.maxAge, s.minIntv = 0, time.Hour
++	w4 := s.start(t, nil, true)
++	w4.s3.Now = later
++	l.grow(1)
++	if code, _ := addCheckpoint(t, w4, l.request(6)); code != http.StatusTooManyRequests {
++		t.Fatalf("request inside the interval after a restart: got %d, want 429", code)
++	}
++	w4.s3.Now = func() time.Time { return time.Now().Add(4 * time.Hour) }
++	if code, _ := addCheckpoint(t, w4, l.request(6)); code != http.StatusOK {
++		t.Fatalf("request after the interval: %d", code)
++	}
++	l.grow(1)
++	if code, _ := addCheckpoint(t, w4, l.request(7)); code != http.StatusTooManyRequests {
++		t.Fatalf("second request inside the interval: got %d, want 429", code)
++	}
++}
++
++func TestLMSReplace(t *testing.T) {
++	l := newFakeLog(t, "example.com/lmslog")
++	s := newLMSSetup(t, "cas", []*fakeLog{l})
++	s.replace = true
++	w := s.start(t, nil, true)
++	l.grow(4)
++	cp := l.checkpoint()
++	code, body := addCheckpoint(t, w, request(0, nil, cp))
++	if code != http.StatusOK {
++		t.Fatalf("got %d %q", code, body)
++	}
++	full := append(append([]byte{}, cp...), body...)
++	if _, err := note.Open(full, note.VerifierList(w.s1.Verifier())); err != nil {
++		t.Fatalf("Ed25519 cosignature: %v", err)
++	}
++	if _, err := note.Open(full, note.VerifierList(w.s3.Verifier())); err != nil {
++		t.Fatalf("LMS cosignature: %v", err)
++	}
++	if _, err := note.Open(full, note.VerifierList(w.s2.Verifier())); err == nil {
++		t.Fatal("replace configuration still produced an ML-DSA-44 cosignature")
++	}
++}
++
++// TestLMSAnchor checks anchor mode for a busy log, and the check a client
++// makes to get the hash-based assurance for a checkpoint that was not anchored.
++func TestLMSAnchor(t *testing.T) {
++	busy := newFakeLog(t, "example.com/busy")
++	quiet := newFakeLog(t, "example.com/quiet")
++	s := newLMSSetup(t, "reserve", []*fakeLog{busy, quiet})
++	s.replace = true
++	s.anchor = map[string]bool{busy.origin: true}
++	s.anchorIntv = 5 * time.Minute
++	w := s.start(t, nil, true)
++	clock := time.Now()
++	w.s3.Now = func() time.Time { return clock }
++	hb, ml, ed := w.s3.Verifier(), w.s2.Verifier(), w.s1.Verifier()
++	has := func(full []byte, v note.Verifier) bool {
++		_, err := note.Open(full, note.VerifierList(v))
++		return err == nil
++	}
++
++	type seen struct {
++		n    int64
++		hash tlog.Hash
++		full []byte
++	}
++	var cps []seen
++	var known int64
++	for i := 0; i < 250; i++ { // one request every 3 s for 12.5 minutes
++		busy.grow(1)
++		cp := busy.checkpoint()
++		code, body := addCheckpoint(t, w, busy.request(known))
++		if code != http.StatusOK {
++			t.Fatalf("request %d: %d %q", i, code, body)
++		}
++		known = busy.n
++		full := append(append([]byte{}, cp...), body...)
++		if !has(full, ed) || !has(full, ml) {
++			t.Fatalf("request %d: Ed25519 or ML-DSA-44 cosignature missing", i)
++		}
++		h, _ := tlog.TreeHash(busy.n, busy.reader())
++		cps = append(cps, seen{busy.n, h, full})
++		clock = clock.Add(3 * time.Second)
++	}
++	var anchors []int
++	for i, c := range cps {
++		if has(c.full, hb) {
++			anchors = append(anchors, i)
++		}
++	}
++	// 750 s at one anchor per 300 s: requests 0, 100 and 200.
++	if len(anchors) != 3 || anchors[0] != 0 || anchors[1] != 100 || anchors[2] != 200 {
++		t.Fatalf("anchored requests: %v", anchors)
++	}
++	if a, sk := w.AnchorStats(); a != 3 || sk != 247 {
++		t.Fatalf("anchored %d skipped %d", a, sk)
++	}
++
++	// Client check: checkpoint 150 has no hash-based cosignature, but it is
++	// consistent with the anchored checkpoint 200.
++	c, a := cps[150], cps[200]
++	proof, err := tlog.ProveTree(a.n, c.n, busy.reader())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := tlog.CheckTree(proof, a.n, a.hash, c.n, c.hash); err != nil {
++		t.Fatalf("honest checkpoint is not consistent with the anchor: %v", err)
++	}
++	// A forged view of the same size (as an attacker who can forge the log's
++	// and the ML-DSA signatures could present) is not.
++	forged := c.hash
++	forged[0] ^= 1
++	if err := tlog.CheckTree(proof, a.n, a.hash, c.n, forged); err == nil {
++		t.Fatal("a forked checkpoint passed the consistency check against the anchor")
++	}
++
++	// The quiet log is not in anchor mode: Ed25519 + hash-based, no ML-DSA-44.
++	quiet.grow(2)
++	cp := quiet.checkpoint()
++	code, body := addCheckpoint(t, w, quiet.request(0))
++	full := append(append([]byte{}, cp...), body...)
++	if code != http.StatusOK || !has(full, hb) || !has(full, ed) || has(full, ml) {
++		t.Fatalf("quiet log: %d hb=%v ed=%v ml=%v", code, has(full, hb), has(full, ed), has(full, ml))
++	}
++}
++
++// ---- fault-injection experiment (LMS_EXP=1 go test -run TestLMSExperiment) ----
++
++type expResult struct {
++	Policy, Fault                    string
++	Requests, OK, Conflicts, Crashes int
++	Signed, Reused, Allocs           int64
++	LeavesUsed, Violations, Verified int
++	BadSigs                          int
++}
++
++func runScenario(t *testing.T, policy, fault string, steps int, seed uint64) expResult {
++	rng := mrand.New(mrand.NewPCG(seed, 7))
++	// Three logs: growing on almost every request, sometimes, and rarely
++	// (the patterns seen at a public witness: CT-like, Sigsum-like, idle).
++	pGrow := []float64{0.98, 0.3, 0.02}
++	var logs []*fakeLog
++	for i := range pGrow {
++		logs = append(logs, newFakeLog(t, fmt.Sprintf("example.com/log%d", i)))
++	}
++	s := newLMSSetup(t, policy, logs)
++	if os.Getenv("LMS_ANCHOR") != "" {
++		// The fastest-growing log is cosigned in anchor mode.
++		s.anchor = map[string]bool{logs[0].origin: true}
++		s.anchorIntv = 2 * time.Millisecond
++	}
++	if os.Getenv("LMS_KEY") == "hss" {
++		// Small bottom trees, so that a run crosses many of them.
++		s.useKey(hssKey(t, hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H10, hbs.LMOTS_SHA256_N24_W4))
++	}
++	o := &releaseOracle{byLeaf: map[uint32][]byte{}, v: hbs.NewVerifierAlg("example.com/witness", s.key.Alg(), s.key.PublicKey())}
++
++	nInst := 1
++	if fault == "ha" {
++		nInst = 2
++	}
++	locals := make([]*LocalLeafStore, nInst)
++	ws := make([]*Witness, nInst)
++	for i := range ws {
++		locals[i] = &LocalLeafStore{Next: map[string]uint32{}}
++		ws[i] = s.start(t, locals[i], true)
++		o.hook(ws[i])
++	}
++	var crashArmed bool
++	testingOnlyAfterSign = func(string) error {
++		if crashArmed {
++			return errors.New("injected crash")
++		}
++		return nil
++	}
++	defer func() { testingOnlyAfterSign = nil }()
++
++	known := make([]int64, len(logs)) // each log's view of the witness's size
++	var snap map[[32]byte][]byte
++	var snapLocals []map[string]uint32
++	res := expResult{Policy: policy, Fault: fault}
++	var mu sync.Mutex
++	// send behaves like a log's client: on 409 it retries once from the size
++	// that the witness reported, and it remembers the size the witness accepted.
++	send := func(w *Witness, li int, old int64) {
++		l := logs[li]
++		for attempt := 0; attempt < 2; attempt++ {
++			code, resp := addCheckpoint(t, w, l.request(old))
++			mu.Lock()
++			res.Requests++
++			switch code {
++			case http.StatusOK:
++				res.OK++
++				known[li] = l.n
++				mu.Unlock()
++				return
++			case http.StatusConflict:
++				res.Conflicts++
++				n, err := strconv.ParseInt(strings.TrimSpace(resp), 10, 64)
++				mu.Unlock()
++				if err != nil || n > l.n {
++					return
++				}
++				old = n
++				continue
++			}
++			mu.Unlock()
++			return
++		}
++	}
++	collect := func(w *Witness) {
++		sg, ru, _, _ := w.LMSStats()
++		res.Signed += sg
++		res.Reused += ru
++	}
++	for step := 0; step < steps; step++ {
++		if fault == "restore" && step == steps*3/10 {
++			snap = s.snapshot()
++			for _, l := range locals {
++				m := map[string]uint32{}
++				for k, v := range l.Next {
++					m[k] = v
++				}
++				snapLocals = append(snapLocals, m)
++			}
++		}
++		if fault == "restore" && step == steps*6/10 {
++			// Restore all witness storage from the older backup, and restart.
++			s.restore(snap)
++			for i := range ws {
++				collect(ws[i])
++				locals[i].Next = snapLocals[i]
++				ws[i] = s.start(t, locals[i], true)
++				o.hook(ws[i])
++			}
++		}
++		li := rng.IntN(len(logs))
++		l := logs[li]
++		if rng.Float64() < pGrow[li] || l.n == 0 {
++			l.grow(1 + rng.IntN(5))
++		}
++		inst := rng.IntN(nInst)
++		crashArmed = fault == "crash" && rng.Float64() < 0.02
++		if crashArmed {
++			res.Crashes++
++			code, _ := addCheckpoint(t, ws[inst], l.request(known[li]))
++			_ = code
++			res.Requests++
++			crashArmed = false
++			collect(ws[inst])
++			ws[inst] = s.start(t, locals[inst], true) // the process restarts
++			o.hook(ws[inst])
++			continue
++		}
++		old := known[li]
++		if fault == "ha" && rng.Float64() < 0.2 {
++			// The same request reaches both instances at once.
++			var wg sync.WaitGroup
++			for i := range ws {
++				wg.Add(1)
++				go func(i int) { defer wg.Done(); send(ws[i], li, old) }(i)
++			}
++			wg.Wait()
++		} else {
++			send(ws[inst], li, old)
++		}
++	}
++	for _, w := range ws {
++		collect(w)
++	}
++	res.Allocs = int64(s.alloc.Count)
++	res.LeavesUsed, res.Violations, res.Verified, res.BadSigs = len(o.byLeaf), o.violations, o.verified, o.badSig
++	return res
++}
++
++func TestLMSExperiment(t *testing.T) {
++	if os.Getenv("LMS_EXP") == "" {
++		t.Skip("set LMS_EXP=1 to run the fault-injection experiment")
++	}
++	steps, _ := strconv.Atoi(os.Getenv("LMS_STEPS"))
++	if steps == 0 {
++		steps = 1500
++	}
++	reps, _ := strconv.Atoi(os.Getenv("LMS_REPS"))
++	if reps == 0 {
++		reps = 3
++	}
++	lmsKey(t)
++	enc := json.NewEncoder(os.Stdout)
++	for _, policy := range []string{"local", "cas", "reserve"} {
++		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
++			continue // anchor mode needs the reserve policy
++		}
++		for _, fault := range []string{"none", "crash", "ha", "restore"} {
++			for r := 0; r < reps; r++ {
++				res := runScenario(t, policy, fault, steps, uint64(r+1))
++				enc.Encode(struct {
++					expResult
++					Rep int
++				}{res, r})
++			}
++		}
++	}
++}
++
++// ---- latency: add-checkpoint with and without the LMS cosigner ----
++
++func TestLMSLatency(t *testing.T) {
++	if os.Getenv("LMS_EXP") == "" {
++		t.Skip("set LMS_EXP=1")
++	}
++	n, _ := strconv.Atoi(os.Getenv("LMS_LAT_N"))
++	if n == 0 {
++		n = 2000
++	}
++	reps, _ := strconv.Atoi(os.Getenv("LMS_LAT_REPS"))
++	if reps == 0 {
++		reps = 1
++	}
++	store := os.Getenv("LMS_STORE") // "" (memory) or "sqlite"
++	enc := json.NewEncoder(os.Stdout)
++	const w4, w8 = hbs.LMOTS_SHA256_N24_W4, hbs.LMOTS_SHA256_N24_W8
++	type mode struct {
++		name, policy string
++		replace      bool
++		key          func() hbs.Key
++		anchor       time.Duration // anchor interval; requests are 3 s apart on a stepped clock
++	}
++	lms15 := func(ot uint32) func() hbs.Key { return func() hbs.Key { return lmsKeyOTS(t, ot) } }
++	hss := func(ot uint32) func() hbs.Key {
++		return func() hbs.Key { return hssKey(t, hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H15, ot) }
++	}
++	modes := []mode{
++		{"Ed25519+ML-DSA-44 (current)", "cas", false, nil, 0},
++		{"Ed25519+ML-DSA-44+LMS H15 w4 (add)", "cas", false, lms15(w4), 0},
++		{"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)", "reserve", false, lms15(w4), 0},
++		{"Ed25519+LMS H15 w4 (replace)", "cas", true, lms15(w4), 0},
++		{"Ed25519+LMS H15 w8 (replace)", "cas", true, lms15(w8), 0},
++		{"Ed25519+HSS H10+H15 w4 (replace)", "reserve", true, hss(w4), 0},
++		{"Ed25519+HSS H10+H15 w8 (replace)", "reserve", true, hss(w8), 0},
++		{"Ed25519+ML-DSA-44+HSS H10+H15 w8 (add)", "reserve", false, hss(w8), 0},
++		{"Busy log, anchor every 5 min: Ed25519+ML-DSA-44, HSS w8 on anchors", "reserve", true, hss(w8), 5 * time.Minute},
++		{"Busy log, anchor every 1 min: Ed25519+ML-DSA-44, HSS w8 on anchors", "reserve", true, hss(w8), time.Minute},
++	}
++	if os.Getenv("LMS_TALL") != "" {
++		modes = append(modes, mode{"Ed25519+LMS H20 w4 (replace)", "reserve", true,
++			func() hbs.Key { return tallKey(t, hbs.LMS_SHA256_M24_H20, w4) }, 0})
++	}
++	for _, m := range modes {
++		for rep := 0; rep < reps; rep++ {
++			l := newFakeLog(t, "example.com/latlog")
++			s := newLMSSetup(t, m.policy, []*fakeLog{l})
++			s.alloc.Size = 64
++			if m.key != nil {
++				s.useKey(m.key())
++				// Compute the first bottom tree before timing requests; its
++				// cost is reported once, as tree_ready_s.
++				if hk, ok := s.key.(*hbs.HSSKey); ok {
++					t0 := time.Now()
++					if err := hk.Prepare(0); err != nil {
++						t.Fatal(err)
++					}
++					if d := time.Since(t0).Seconds(); d > 0.05 {
++						enc.Encode(map[string]any{"mode": m.name, "tree_ready_s": d})
++					}
++				}
++			}
++			s.replace = m.replace
++			if store == "sqlite" {
++				path := filepath.Join(t.TempDir(), "lock.db")
++				conn, err := sqlite.OpenConn(path, 0)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if err := sqlitex.ExecTransient(conn,
++					"CREATE TABLE checkpoints (logID BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT", nil); err != nil {
++					t.Fatal(err)
++				}
++				conn.Close()
++				b, err := ctlog.NewSQLiteBackend(context.Background(), path, slog.New(slog.DiscardHandler))
++				if err != nil {
++					t.Fatal(err)
++				}
++				s.store = b
++			}
++			if m.anchor > 0 {
++				s.anchor = map[string]bool{l.origin: true}
++				s.anchorIntv = m.anchor
++			}
++			w := s.start(t, nil, m.key != nil)
++			if w.s3 != nil && os.Getenv("LMS_VERIFY") != "" {
++				w.s3.VerifyBeforeRelease = true
++			}
++			clock := time.Now()
++			if m.anchor > 0 {
++				w.s3.Now = func() time.Time { return clock }
++			}
++			var known int64
++			var lat []float64
++			var respBytes, storedBytes int
++			var lineBytes []int
++			for i := 0; i < n; i++ {
++				l.grow(1)
++				body := l.request(known)
++				t0 := time.Now()
++				code, resp := addCheckpoint(t, w, body)
++				lat = append(lat, float64(time.Since(t0).Microseconds())/1000)
++				if code != http.StatusOK {
++					t.Fatalf("%s: %d %q", m.name, code, resp)
++				}
++				known = l.n
++				respBytes += len(resp)
++				clock = clock.Add(3 * time.Second)
++				if i == n-1 {
++					full := append(append([]byte{}, l.checkpoint()...), resp...)
++					if m.key != nil && m.anchor == 0 {
++						if _, err := note.Open(full, note.VerifierList(w.s3.Verifier())); err != nil {
++							t.Fatalf("%s: hash-based cosignature does not verify: %v", m.name, err)
++						}
++					}
++					for _, line := range strings.SplitAfter(resp, "\n") {
++						if line != "" {
++							lineBytes = append(lineBytes, len(line))
++						}
++					}
++				}
++			}
++			for _, v := range s.lock.m {
++				if len(v) > storedBytes {
++					storedBytes = len(v)
++				}
++			}
++			sum := 0.0
++			for _, x := range lat {
++				sum += x
++			}
++			sortFloats(lat)
++			anchored, _ := w.AnchorStats()
++			enc.Encode(map[string]any{"mode": m.name, "rep": rep, "store": store, "requests": n, "anchored": anchored, "verify_before_release": os.Getenv("LMS_VERIFY") != "",
++				"mean_latency_ms": sum / float64(n), "p50_latency_ms": lat[n/2], "p99_latency_ms": lat[n*99/100],
++				"mean_response_bytes": respBytes / n, "cosig_line_bytes": lineBytes, "stored_note_bytes": storedBytes})
++		}
++	}
++}
++
++func sortFloats(a []float64) {
++	for i := 1; i < len(a); i++ {
++		for j := i; j > 0 && a[j] < a[j-1]; j-- {
++			a[j], a[j-1] = a[j-1], a[j]
++		}
++	}
++}
++
++// ---- workload replay (LMS_REPLAY=logs.json go test -run TestLMSReplay) ----
++
++// TestLMSReplay drives the witness with the per-log request rates observed at
++// a public witness, on a stepped clock: quiet logs with M2 and a freshness
++// window, busy logs in anchor mode, the reservation policy, a two-level key
++// and restarts at the observed rate. It reports the leaves actually consumed.
++func TestLMSReplay(t *testing.T) {
++	path := os.Getenv("LMS_REPLAY")
++	if path == "" {
++		t.Skip("set LMS_REPLAY to a JSON list of {origin, signed, grow, busy} (per day)")
++	}
++	envF := func(name string, def float64) float64 {
++		if v, err := strconv.ParseFloat(os.Getenv(name), 64); err == nil {
++			return v
++		}
++		return def
++	}
++	daysOther, daysBusy := envF("LMS_REPLAY_DAYS_OTHER", 14), envF("LMS_REPLAY_DAYS_BUSY", 1)
++	restartsPerDay := envF("LMS_REPLAY_RESTARTS", 1.143)
++	block := uint32(envF("LMS_REPLAY_BLOCK", 64))
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var spec []struct {
++		Origin       string
++		Signed, Grow float64
++		Busy         bool
++	}
++	if err := json.Unmarshal(raw, &spec); err != nil {
++		t.Fatal(err)
++	}
++	rng := mrand.New(mrand.NewPCG(1, 2))
++	type ev struct {
++		at  float64 // seconds
++		log int
++	}
++	var evs []ev
++	var logs []*fakeLog
++	anchor := map[string]bool{}
++	for i, sp := range spec {
++		l := newFakeLog(t, fmt.Sprintf("example.com/replay/%d", i))
++		logs = append(logs, l)
++		days := daysOther
++		if sp.Busy {
++			days = daysBusy
++			anchor[l.origin] = true
++		}
++		rate := sp.Signed / 86400
++		for at := rng.ExpFloat64() / rate; at < days*86400; at += rng.ExpFloat64() / rate {
++			evs = append(evs, ev{at, i})
++		}
++	}
++	slices.SortFunc(evs, func(a, b ev) int { return cmp.Compare(a.at, b.at) })
++
++	s := newLMSSetup(t, "reserve", logs)
++	s.useKey(hssKey(t, hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H15, hbs.LMOTS_SHA256_N24_W4))
++	s.alloc.Size = block
++	s.replace = true
++	s.maxAge = time.Hour
++	s.anchor, s.anchorIntv = anchor, 5*time.Minute
++	start := time.Now()
++	clock := start
++	var mu sync.Mutex
++	usedBy := map[string]int{}
++	leafSeen := map[uint32][]byte{}
++	violations := 0
++	var totals [6]int64 // signed, reused, rateLimited, allocs, anchored, skipped
++	var w *Witness
++	collect := func() {
++		if w == nil {
++			return
++		}
++		a, b, c, d := w.LMSStats()
++		e, f := w.AnchorStats()
++		for i, v := range []int64{a, b, c, d, e, f} {
++			totals[i] += v
++		}
++	}
++	launch := func() {
++		collect()
++		w = s.start(t, nil, true)
++		w.s3.Now = func() time.Time { return clock }
++		w.lms.onRelease = func(origin string, leaf uint32, signed []byte) {
++			mu.Lock()
++			defer mu.Unlock()
++			usedBy[origin]++
++			cs, _, _ := hbs.FindCosignature(signed, w.s3.Name(), w.s3.KeyHash())
++			if prev, ok := leafSeen[leaf]; ok && !bytes.Equal(prev, cs) {
++				violations++
++			}
++			leafSeen[leaf] = cs[:16]
++		}
++	}
++	launch()
++	nextRestart := 86400 / restartsPerDay
++	restarts := 0
++	known := make([]int64, len(logs))
++	fails := 0
++	for _, e := range evs {
++		for e.at >= nextRestart {
++			launch()
++			restarts++
++			nextRestart += 86400 / restartsPerDay
++		}
++		clock = start.Add(time.Duration(e.at * float64(time.Second)))
++		l, sp := logs[e.log], spec[e.log]
++		if l.n == 0 || rng.Float64() < sp.Grow/sp.Signed {
++			l.grow(1)
++		}
++		code, _ := addCheckpoint(t, w, l.request(known[e.log]))
++		if code != http.StatusOK {
++			fails++
++			continue
++		}
++		known[e.log] = l.n
++	}
++	collect()
++	var usedOther, usedBusy int
++	for i, l := range logs {
++		if spec[i].Busy {
++			usedBusy += usedBy[l.origin]
++		} else {
++			usedOther += usedBy[l.origin]
++		}
++	}
++	hk := s.key.(*hbs.HSSKey)
++	json.NewEncoder(os.Stdout).Encode(map[string]any{
++		"logs": len(logs), "busy_logs": len(anchor), "requests": len(evs), "failed": fails,
++		"days_other": daysOther, "days_busy": daysBusy, "restarts": restarts, "block": block,
++		"other_leaves_per_day": float64(usedOther) / daysOther, "busy_leaves_per_day": float64(usedBusy) / daysBusy,
++		"signed": totals[0], "reused_m2": totals[1], "blocks": totals[3], "anchored": totals[4], "anchor_skipped": totals[5],
++		"leaves_reserved": int64(totals[3]) * int64(block), "leaf_reuse_violations": violations,
++		"bottom_trees_computed": hk.Generated,
++	})
++}
++
++// TestAnchorClient exercises hbs.CheckAnchored, the client's side of anchor
++// mode, and with LMS_EXP=1 reports what the check costs for a log of a
++// million entries that grows by 50,000 entries between anchors.
++func TestAnchorClient(t *testing.T) {
++	size, gap := 2000, 500
++	if os.Getenv("LMS_EXP") != "" {
++		size, gap = 1_000_000, 50_000
++	}
++	busy := newFakeLog(t, "example.com/busy")
++	other := newFakeLog(t, "example.com/other")
++	s := newLMSSetup(t, "reserve", []*fakeLog{busy, other})
++	s.useKey(hssKey(t, hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H15, hbs.LMOTS_SHA256_N24_W8))
++	s.replace = true
++	s.anchor = map[string]bool{busy.origin: true, other.origin: true}
++	s.anchorIntv = 5 * time.Minute
++	w := s.start(t, nil, true)
++	clock := time.Now()
++	w.s3.Now = func() time.Time { return clock }
++	hb := w.s3.Verifier()
++	step := func(l *fakeLog, known int64, grow int) (string, []byte) {
++		l.grow(grow)
++		cp := l.checkpoint()
++		code, body := addCheckpoint(t, w, l.request(known))
++		if code != http.StatusOK {
++			t.Fatalf("%d %q", code, body)
++		}
++		n, err := note.Open(cp, note.VerifierList(mustVerifier(t, l.vkey)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return n.Text, append(append([]byte{}, cp...), body...)
++	}
++	_, first := step(busy, 0, size) // anchored: the first cosignature of the log
++	clock = clock.Add(3 * time.Second)
++	text, plain := step(busy, int64(size), 10) // not anchored
++	if _, err := note.Open(plain, note.VerifierList(hb)); err == nil {
++		t.Fatal("second checkpoint was anchored too")
++	}
++	cn := busy.n
++	clock = clock.Add(5 * time.Minute)
++	_, anchor := step(busy, cn, gap) // anchored
++	proof, err := tlog.ProveTree(busy.n, cn, busy.reader())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := hbs.CheckAnchored(hb, text, anchor, proof); err != nil {
++		t.Fatalf("honest checkpoint: %v", err)
++	}
++	// The anchor itself, and a checkpoint of the same size, need no proof.
++	an, _ := note.Open(anchor, note.VerifierList(hb))
++	if err := hbs.CheckAnchored(hb, an.Text, anchor, nil); err != nil {
++		t.Fatalf("anchor against itself: %v", err)
++	}
++	// A forked checkpoint of the same size, as an attacker who forges the
++	// log's and the lattice signatures could present.
++	c, _ := torchwood.ParseCheckpoint(text)
++	c.Hash[0] ^= 1
++	if hbs.CheckAnchored(hb, c.String(), anchor, proof) == nil {
++		t.Fatal("forked checkpoint accepted")
++	}
++	// An older anchor, a checkpoint without the hash-based cosignature used
++	// as anchor, an anchor of another log, and a damaged anchor.
++	if hbs.CheckAnchored(hb, text, first, proof) == nil {
++		t.Fatal("anchor older than the checkpoint accepted")
++	}
++	if hbs.CheckAnchored(hb, text, plain, nil) == nil {
++		t.Fatal("note without hash-based cosignature accepted as anchor")
++	}
++	_, foreign := step(other, 0, size+gap+10)
++	if hbs.CheckAnchored(hb, text, foreign, proof) == nil {
++		t.Fatal("anchor of another log accepted")
++	}
++	bad := bytes.Replace(anchor, []byte("example.com/busy\n"), []byte("example.com/busy\n1"), 1)
++	if hbs.CheckAnchored(hb, text, bad, proof) == nil {
++		t.Fatal("damaged anchor accepted")
++	}
++	if os.Getenv("LMS_EXP") == "" {
++		return
++	}
++	const reps = 2000
++	t0 := time.Now()
++	for i := 0; i < reps; i++ {
++		if err := hbs.CheckAnchored(hb, text, anchor, proof); err != nil {
++			t.Fatal(err)
++		}
++	}
++	total := time.Since(t0)
++	a, _ := torchwood.ParseCheckpoint(an.Text)
++	t1 := time.Now()
++	for i := 0; i < reps; i++ {
++		if err := tlog.CheckTree(proof, a.N, a.Hash, cn, func() tlog.Hash { c, _ := torchwood.ParseCheckpoint(text); return c.Hash }()); err != nil {
++			t.Fatal(err)
++		}
++	}
++	proofOnly := time.Since(t1)
++	_, line, _ := hbs.FindCosignature(anchor, hb.Name(), hb.KeyHash())
++	json.NewEncoder(os.Stdout).Encode(map[string]any{
++		"checkpoint_size": cn, "anchor_size": busy.n, "proof_hashes": len(proof), "proof_bytes": 32 * len(proof),
++		"anchor_note_bytes": len(anchor), "hash_based_line_bytes": len(line),
++		"check_us": float64(total.Microseconds()) / reps, "consistency_us": float64(proofOnly.Microseconds()) / reps,
++	})
++}
++
++func mustVerifier(t testing.TB, vkey string) note.Verifier {
++	v, err := note.NewVerifier(vkey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return v
++}
++
++// TestAllocatorCost reports what one block costs at the durable allocator
++// (write, fsync, rename, fsync of the directory). LMS_ALLOC_DIR selects the
++// volume; the default is the test's temporary directory.
++func TestAllocatorCost(t *testing.T) {
++	if os.Getenv("LMS_EXP") == "" {
++		t.Skip("set LMS_EXP=1")
++	}
++	dir := os.Getenv("LMS_ALLOC_DIR")
++	if dir == "" {
++		dir = t.TempDir()
++	}
++	a := &hbs.FileAllocator{Path: filepath.Join(dir, "lms-alloc"), Size: 64}
++	defer os.Remove(a.Path)
++	const n = 500
++	var lat []float64
++	last := uint32(0)
++	for i := 0; i < n; i++ {
++		t0 := time.Now()
++		q, err := a.Alloc()
++		lat = append(lat, float64(time.Since(t0).Microseconds())/1000)
++		if err != nil || (i > 0 && q != last+64) {
++			t.Fatalf("alloc %d: %d %v", i, q, err)
++		}
++		last = q
++	}
++	sum := 0.0
++	for _, x := range lat {
++		sum += x
++	}
++	sortFloats(lat)
++	json.NewEncoder(os.Stdout).Encode(map[string]any{"allocations": n, "block": 64, "dir": dir,
++		"mean_ms": sum / n, "p50_ms": lat[n/2], "p99_ms": lat[n*99/100], "per_signature_us_if_block_used": 1000 * sum / n / 64})
++}
+diff --git a/internal/witness/witness.go b/internal/witness/witness.go
+index 8abcd01..b3cf69a 100644
+--- a/internal/witness/witness.go
++++ b/internal/witness/witness.go
+@@ -29,6 +29,7 @@ import (
+ 	"time"
+ 
+ 	"filippo.io/sunlight/internal/ctlog"
++	"filippo.io/sunlight/internal/hbs"
+ 	"filippo.io/sunlight/internal/xaes256gcm"
+ 	"filippo.io/torchwood"
+ 	"github.com/prometheus/client_golang/prometheus"
+@@ -48,6 +49,49 @@ type Config struct {
+ 	Backend ctlog.Backend
+ 	Lock    ctlog.LockBackend
+ 	Log     *slog.Logger
++
++	// --- Research prototype: stateful hash-based (LMS) cosignatures. ---
++
++	// KeyLMS, if set, adds an LMS cosignature to every cosigned checkpoint.
++	KeyLMS hbs.Key
++	// LMSPolicy selects how the next LMS leaf is chosen:
++	//   "cas":     the leaf after the one in the stored checkpoint, so the leaf
++	//              index is committed by the same compare-and-swap as the
++	//              checkpoint (blocks come from LMSAllocator);
++	//   "reserve": like "cas", but every process takes a fresh block from
++	//              LMSAllocator for each log the first time it signs for it;
++	//   "local":   a per-process counter in LMSLocal, written before signing,
++	//              over a fixed per-log sector (baseline).
++	LMSPolicy    string
++	LMSAllocator hbs.Allocator
++	LMSLocal     *LocalLeafStore
++	LMSSector    uint32 // sector size for "local"
++	// LMSIdempotent reuses the stored LMS cosignature when a request does not
++	// grow the tree (the Ed25519 and ML-DSA-44 cosignatures are still fresh).
++	LMSIdempotent bool
++	// LMSMaxReuseAge, if not zero, bounds how old a reused LMS cosignature may
++	// be: an older one is replaced by a fresh one (one leaf per window at most).
++	LMSMaxReuseAge time.Duration
++	// LMSMinInterval rejects (429) requests that would spend a new LMS leaf for
++	// a log sooner than this after its stored LMS cosignature was made.
++	LMSMinInterval time.Duration
++	// LMSReplaceMLDSA cosigns with Ed25519 + LMS only, leaving out ML-DSA-44
++	// (the "replace" configuration; the default adds LMS as a third signature).
++	LMSReplaceMLDSA bool
++	// LMSAnchorLogs lists the origins of busy logs that are cosigned in anchor
++	// mode: every checkpoint gets the Ed25519 and ML-DSA-44 cosignatures, and at
++	// most one checkpoint per LMSAnchorInterval also gets a hash-based one. A
++	// client that wants the hash-based assurance for another checkpoint checks
++	// that it is consistent with a later anchored checkpoint. Anchor mode needs
++	// the "reserve" policy, since most stored checkpoints carry no leaf index.
++	LMSAnchorLogs     map[string]bool
++	LMSAnchorInterval time.Duration
++}
++
++// LocalLeafStore is the "local" policy's per-process leaf counter file.
++type LocalLeafStore struct {
++	mu   sync.Mutex
++	Next map[string]uint32
+ }
+ 
+ // backendKeyForCheckpoint computes the LockBackend key for the given log origin.
+@@ -130,6 +174,8 @@ func OriginHash(origin string) string {
+ type Witness struct {
+ 	c          *Config
+ 	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
++	s3         *hbs.Cosigner                // optional LMS witness signer (prototype)
++	lms        lmsStats
+ 	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
+ 	ticketAEAD cipher.AEAD
+ 	m          metrics
+@@ -232,6 +278,12 @@ type logState struct {
+ 	// [logState.mirrorCheckpointLocked].
+ 	nextEntry        int64                  // can be -1 if not set yet
+ 	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
++
++	// LMS prototype state, guarded by mu. For "reserve", the block this
++	// process owns for this log: leaves [lmsNext, lmsEnd).
++	lmsNext, lmsEnd int64
++	// When this process last anchored this log (anchor mode).
++	lmsAnchorLast time.Time
+ }
+ 
+ func newLogState(origin string) *logState {
+@@ -396,6 +448,24 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+ 	}
+ 
+ 	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
++	if config.KeyLMS != nil {
++		w.s3 = hbs.NewCosigner(config.Name, config.KeyLMS)
++		switch config.LMSPolicy {
++		case "cas", "reserve":
++			if config.LMSAllocator == nil {
++				return nil, fmt.Errorf("LMS policy %q needs an allocator", config.LMSPolicy)
++			}
++		case "local":
++			if config.LMSLocal == nil || config.LMSSector == 0 {
++				return nil, fmt.Errorf("LMS policy local needs LMSLocal and LMSSector")
++			}
++		default:
++			return nil, fmt.Errorf("unknown LMS policy %q", config.LMSPolicy)
++		}
++		if len(config.LMSAnchorLogs) > 0 && (config.LMSPolicy != "reserve" || config.LMSAnchorInterval <= 0) {
++			return nil, fmt.Errorf("LMS anchor mode needs the reserve policy and an interval")
++		}
++	}
+ 
+ 	if config.MirrorName != "" {
+ 		if config.MirrorName == config.Name {
+@@ -764,6 +834,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
++	if err == errLMSRateLimited {
++		rw.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(w.c.LMSMinInterval.Seconds()))))
++		http.Error(rw, err.Error(), http.StatusTooManyRequests)
++		return
++	}
+ 	if err, ok := err.(*conflictError); ok {
+ 		rw.Header().Set("Content-Type", "text/x.tlog.size")
+ 		rw.WriteHeader(http.StatusConflict)
+@@ -895,9 +970,39 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+ 	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
+ 	// Include the log's signature that we verified, but not any unverified
+ 	// signatures, which might be maliciously crafted to collide with our signature.
++	signers := []note.Signer{w.s1, w.s2}
++	lmsAnchor := w.s3 != nil && w.c.LMSAnchorLogs[origin]
++	if w.s3 != nil && w.c.LMSReplaceMLDSA && !lmsAnchor {
++		signers = []note.Signer{w.s1}
++	}
++	var lmsReuse []byte
++	var lmsArmed *hbs.ArmedSigner
++	if w.s3 != nil {
++		var err error
++		if lmsAnchor {
++			lmsReuse, lmsArmed, err = w.prepareAnchorLocked(l, known.Bytes, known.N, known.Hash, newSize, newHash)
++		} else {
++			lmsReuse, lmsArmed, err = w.prepareLMSLocked(l, known.Bytes, known.N, known.Hash, newSize, newHash)
++		}
++		if err != nil {
++			return nil, err
++		}
++		if lmsArmed != nil {
++			signers = append(signers, lmsArmed)
++		}
++	}
+ 	signed, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
+ 		Origin: origin, Tree: tlog.Tree{N: newSize, Hash: newHash},
+-	}.String(), Sigs: submitted.Sigs}, w.s1, w.s2)
++	}.String(), Sigs: submitted.Sigs}, signers...)
++	if err == nil && lmsReuse != nil {
++		signed = append(signed, lmsReuse...)
++	}
++	if err == nil && testingOnlyAfterSign != nil {
++		// Fault injection: a crash after signing, before the compare-and-swap.
++		if err := testingOnlyAfterSign(origin); err != nil {
++			return nil, err
++		}
++	}
+ 	if err != nil {
+ 		// Don't return the error here and below, to avoid leaking the signature
+ 		// before the backend compare-and-swap succeeds, which is the ultimate
+@@ -923,6 +1028,18 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+ 		return nil, fmtErrorf("internal error: failed to store new checkpoint")
+ 	}
+ 	l.checkpoint = newLock
++	if lmsArmed != nil {
++		if lmsAnchor {
++			l.lmsAnchorLast = w.s3.Now()
++			w.lms.anchored.Add(1)
++		}
++		w.lms.signed.Add(1)
++		if w.lms.onRelease != nil {
++			w.lms.onRelease(origin, lmsArmed.Leaf(), signed)
++		}
++	} else if lmsReuse != nil {
++		w.lms.reused.Add(1)
++	}
+ 
+ 	backendKey := OriginHash(origin) + "/checkpoint"
+ 	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {

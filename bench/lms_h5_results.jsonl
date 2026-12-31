@@ -1,0 +1,4 @@
+{"lms":10,"ots":7,"n":24,"w":4,"h":5,"sig_bytes":1380,"pk_bytes":48,"keygen_s":0.012310,"keygen_hashes":26207,"sign_ms":0.134314,"sign_hashes":433.2,"verify_ms":0.122387,"verify_hashes":392.8,"verify_fail":0}
+{"lms":10,"ots":8,"n":24,"w":8,"h":5,"sig_bytes":780,"pk_bytes":48,"keygen_s":0.066405,"keygen_hashes":213087,"sign_ms":1.061753,"sign_hashes":3398.8,"verify_ms":1.008374,"verify_hashes":3267.2,"verify_fail":0}
+{"lms":5,"ots":3,"n":32,"w":4,"h":5,"sig_bytes":2348,"pk_bytes":56,"keygen_s":0.011236,"keygen_hashes":34399,"sign_ms":0.170099,"sign_hashes":557.9,"verify_ms":0.160131,"verify_hashes":524.1,"verify_fail":0}
+{"lms":5,"ots":4,"n":32,"w":8,"h":5,"sig_bytes":1292,"pk_bytes":56,"keygen_s":0.084773,"keygen_hashes":278623,"sign_ms":1.258915,"sign_hashes":4163.8,"verify_ms":1.384473,"verify_hashes":4550.2,"verify_fail":0}

@@ -1,0 +1,7 @@
+The measurement files in this directory (c) 2026 Jaeheung Lee are licensed
+under the Creative Commons Attribution 4.0 International License (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+
+They were collected from public endpoints: the metrics page of a public
+transparency-log witness and the checkpoint API of Sigstore's Rekor log.
+When you use them, please cite the paper named in the README.

@@ -1,0 +1,5 @@
+Policy,Fault,reps,requests,signed,reused_M2,violations,cosigs_verified,bad_sigs,crashes,block_allocs
+reserve,none,3,4500,1332,2510,0,1332,0,0,12
+reserve,crash,3,4500,1310,2525,0,1310,0,82,175
+reserve,ha,3,5936,1372,2139,0,1372,0,0,18
+reserve,restore,3,4509,1335,2509,0,1335,0,0,18

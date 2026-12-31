@@ -1,0 +1,5 @@
+store,configuration,bottom_tree_ready_s
+memory,Ed25519+HSS H10+H15 w4 (replace),1.553917431
+memory,Ed25519+HSS H10+H15 w8 (replace),12.462729285
+sqlite,Ed25519+HSS H10+H15 w4 (replace),1.588727988
+sqlite,Ed25519+HSS H10+H15 w8 (replace),13.375489293

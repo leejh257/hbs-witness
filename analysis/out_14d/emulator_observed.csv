@@ -1,0 +1,21 @@
+policy,fault,runs,violations_mean,runs_with_violation,signatures,leaves_used
+A_after,none,5,0.0,0,32454.8,32454.8
+A_after,crash 1e-3,5,7.2,5,32425.8,32418.6
+A_after,ambiguous CAS 1e-3,5,0.0,0,32454.8,32454.8
+A_after,HA (2 instances),5,15838.8,5,32310.2,16471.4
+A_after,restore 24h-old snapshot,5,1095.2,5,32460.2,31362.4
+B_before,none,5,0.0,0,32454.8,32454.8
+B_before,crash 1e-3,5,0.0,0,32425.8,32425.8
+B_before,ambiguous CAS 1e-3,5,0.0,0,32454.8,32454.8
+B_before,HA (2 instances),5,15838.8,5,32310.2,16471.4
+B_before,restore 24h-old snapshot,5,1095.2,5,32460.2,31362.4
+C_cas,none,5,0.0,0,32459.4,32459.4
+C_cas,crash 1e-3,5,0.0,0,32453.2,32453.2
+C_cas,ambiguous CAS 1e-3,5,0.0,0,32426.2,32426.2
+C_cas,HA (2 instances),5,0.0,0,32393.8,32393.8
+C_cas,restore 24h-old snapshot,5,1076.8,5,32463.2,31383.8
+D_cas_res,none,5,0.0,0,32459.4,32459.4
+D_cas_res,crash 1e-3,5,0.0,0,32453.2,32453.2
+D_cas_res,ambiguous CAS 1e-3,5,0.0,0,32426.2,32426.2
+D_cas_res,HA (2 instances),5,0.0,0,32393.8,32393.8
+D_cas_res,restore 24h-old snapshot,5,0.0,0,32463.2,32463.2

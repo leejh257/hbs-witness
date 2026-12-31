@@ -1,0 +1,41 @@
+mode,store,verify_before_release,sessions,mean_ms,sd_ms,ci95_half_ms,min_ms,max_ms
+"Busy log, anchor every 1 min: Ed25519+ML-DSA-44, HSS w8 on anchors",memory,False,5,0.742,0.075,0.093,0.681,0.866
+"Busy log, anchor every 5 min: Ed25519+ML-DSA-44, HSS w8 on anchors",memory,False,5,0.725,0.054,0.068,0.661,0.795
+Ed25519+HSS H10+H15 w4 (replace),memory,False,5,0.347,0.043,0.053,0.313,0.421
+Ed25519+HSS H10+H15 w8 (replace),memory,False,5,0.628,0.033,0.041,0.589,0.677
+Ed25519+LMS H15 w4 (replace),memory,False,5,0.34,0.043,0.054,0.289,0.405
+Ed25519+LMS H15 w8 (replace),memory,False,5,0.618,0.052,0.064,0.548,0.694
+Ed25519+ML-DSA-44 (current),memory,False,5,0.726,0.061,0.076,0.656,0.793
+Ed25519+ML-DSA-44+HSS H10+H15 w8 (add),memory,False,5,1.144,0.119,0.148,1.012,1.31
+Ed25519+ML-DSA-44+LMS H15 w4 (add),memory,False,5,0.838,0.09,0.112,0.757,0.991
+"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)",memory,False,5,0.847,0.088,0.11,0.769,0.988
+"Busy log, anchor every 1 min: Ed25519+ML-DSA-44, HSS w8 on anchors",memory,True,5,0.785,0.06,0.075,0.724,0.866
+"Busy log, anchor every 5 min: Ed25519+ML-DSA-44, HSS w8 on anchors",memory,True,5,0.732,0.068,0.085,0.679,0.846
+Ed25519+HSS H10+H15 w4 (replace),memory,True,5,0.446,0.03,0.037,0.414,0.486
+Ed25519+HSS H10+H15 w8 (replace),memory,True,5,1.352,0.057,0.07,1.26,1.415
+Ed25519+LMS H15 w4 (replace),memory,True,5,0.374,0.025,0.031,0.352,0.412
+Ed25519+LMS H15 w8 (replace),memory,True,5,1.007,0.026,0.033,0.978,1.034
+Ed25519+ML-DSA-44 (current),memory,True,5,0.708,0.031,0.038,0.674,0.742
+Ed25519+ML-DSA-44+HSS H10+H15 w8 (add),memory,True,5,1.82,0.092,0.114,1.712,1.961
+Ed25519+ML-DSA-44+LMS H15 w4 (add),memory,True,5,0.884,0.059,0.074,0.835,0.976
+"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)",memory,True,5,0.907,0.088,0.109,0.792,0.998
+"Busy log, anchor every 1 min: Ed25519+ML-DSA-44, HSS w8 on anchors",sqlite,False,5,1.047,0.121,0.151,0.959,1.255
+"Busy log, anchor every 5 min: Ed25519+ML-DSA-44, HSS w8 on anchors",sqlite,False,5,1.043,0.031,0.038,0.995,1.072
+Ed25519+HSS H10+H15 w4 (replace),sqlite,False,5,0.611,0.022,0.028,0.577,0.634
+Ed25519+HSS H10+H15 w8 (replace),sqlite,False,5,0.996,0.082,0.102,0.956,1.143
+Ed25519+LMS H15 w4 (replace),sqlite,False,5,0.631,0.085,0.105,0.553,0.743
+Ed25519+LMS H15 w8 (replace),sqlite,False,5,0.901,0.047,0.058,0.843,0.974
+Ed25519+ML-DSA-44 (current),sqlite,False,5,1.017,0.124,0.153,0.914,1.218
+Ed25519+ML-DSA-44+HSS H10+H15 w8 (add),sqlite,False,5,1.476,0.049,0.06,1.419,1.522
+Ed25519+ML-DSA-44+LMS H15 w4 (add),sqlite,False,5,1.204,0.125,0.155,0.989,1.311
+"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)",sqlite,False,5,1.149,0.11,0.137,0.986,1.277
+"Busy log, anchor every 1 min: Ed25519+ML-DSA-44, HSS w8 on anchors",sqlite,True,5,1.163,0.087,0.108,1.077,1.298
+"Busy log, anchor every 5 min: Ed25519+ML-DSA-44, HSS w8 on anchors",sqlite,True,5,1.154,0.11,0.137,1.003,1.302
+Ed25519+HSS H10+H15 w4 (replace),sqlite,True,5,0.779,0.076,0.095,0.683,0.87
+Ed25519+HSS H10+H15 w8 (replace),sqlite,True,5,1.822,0.102,0.127,1.729,1.995
+Ed25519+LMS H15 w4 (replace),sqlite,True,5,0.68,0.046,0.057,0.605,0.724
+Ed25519+LMS H15 w8 (replace),sqlite,True,5,1.383,0.051,0.063,1.332,1.465
+Ed25519+ML-DSA-44 (current),sqlite,True,5,1.115,0.144,0.179,0.994,1.351
+Ed25519+ML-DSA-44+HSS H10+H15 w8 (add),sqlite,True,5,2.31,0.059,0.073,2.209,2.353
+Ed25519+ML-DSA-44+LMS H15 w4 (add),sqlite,True,5,1.296,0.082,0.102,1.176,1.363
+"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)",sqlite,True,5,1.291,0.153,0.189,1.07,1.46

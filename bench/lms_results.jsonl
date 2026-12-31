@@ -1,0 +1,12 @@
+{"lms":10,"ots":7,"n":24,"w":4,"h":5,"sig_bytes":1380,"pk_bytes":48,"keygen_s":0.009260,"keygen_hashes":26207,"sign_ms":0.133721,"sign_hashes":426.6,"verify_ms":0.019583,"verify_hashes":62.9,"verify_fail":840}
+{"lms":11,"ots":7,"n":24,"w":4,"h":10,"sig_bytes":1500,"pk_bytes":48,"keygen_s":0.258465,"keygen_hashes":838655,"sign_ms":0.130042,"sign_hashes":426.6,"verify_ms":0.125338,"verify_hashes":404.4,"verify_fail":0}
+{"lms":12,"ots":7,"n":24,"w":4,"h":15,"sig_bytes":1620,"pk_bytes":48,"keygen_s":8.658819,"keygen_hashes":26836991,"sign_ms":0.138720,"sign_hashes":426.6,"verify_ms":0.129086,"verify_hashes":409.4,"verify_fail":0}
+{"lms":10,"ots":8,"n":24,"w":8,"h":5,"sig_bytes":780,"pk_bytes":48,"keygen_s":0.066400,"keygen_hashes":213087,"sign_ms":0.996767,"sign_hashes":3244.8,"verify_ms":0.161757,"verify_hashes":522.8,"verify_fail":840}
+{"lms":11,"ots":8,"n":24,"w":8,"h":10,"sig_bytes":900,"pk_bytes":48,"keygen_s":2.108989,"keygen_hashes":6818815,"sign_ms":0.997064,"sign_hashes":3244.8,"verify_ms":1.076309,"verify_hashes":3426.2,"verify_fail":0}
+{"lms":12,"ots":8,"n":24,"w":8,"h":15,"sig_bytes":1020,"pk_bytes":48,"keygen_s":70.314696,"keygen_hashes":218202111,"sign_ms":1.027415,"sign_hashes":3244.8,"verify_ms":1.163534,"verify_hashes":3431.2,"verify_fail":0}
+{"lms":5,"ots":3,"n":32,"w":4,"h":5,"sig_bytes":2348,"pk_bytes":56,"keygen_s":0.011220,"keygen_hashes":34399,"sign_ms":0.172055,"sign_hashes":566.0,"verify_ms":0.025841,"verify_hashes":83.9,"verify_fail":840}
+{"lms":6,"ots":3,"n":32,"w":4,"h":10,"sig_bytes":2508,"pk_bytes":56,"keygen_s":0.334175,"keygen_hashes":1100799,"sign_ms":0.169891,"sign_hashes":566.0,"verify_ms":0.158706,"verify_hashes":521.0,"verify_fail":0}
+{"lms":7,"ots":3,"n":32,"w":4,"h":15,"sig_bytes":2668,"pk_bytes":56,"keygen_s":11.139989,"keygen_hashes":35225599,"sign_ms":0.173897,"sign_hashes":566.0,"verify_ms":0.160981,"verify_hashes":526.0,"verify_fail":0}
+{"lms":5,"ots":4,"n":32,"w":8,"h":5,"sig_bytes":1292,"pk_bytes":56,"keygen_s":0.083237,"keygen_hashes":278623,"sign_ms":1.275686,"sign_hashes":4256.2,"verify_ms":0.259646,"verify_hashes":728.0,"verify_fail":840}
+{"lms":6,"ots":4,"n":32,"w":8,"h":10,"sig_bytes":1452,"pk_bytes":56,"keygen_s":2.892627,"keygen_hashes":8915967,"sign_ms":1.314645,"sign_hashes":4256.2,"verify_ms":1.378269,"verify_hashes":4462.8,"verify_fail":0}
+{"lms":7,"ots":4,"n":32,"w":8,"h":15,"sig_bytes":1612,"pk_bytes":56,"keygen_s":89.499608,"keygen_hashes":285310975,"sign_ms":1.269446,"sign_hashes":4256.2,"verify_ms":1.417304,"verify_hashes":4467.8,"verify_fail":0}
