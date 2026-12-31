@@ -1,0 +1,47 @@
+#!/bin/bash
+# Runs the prototype experiments of the paper and writes their raw results
+# (JSON lines) to the directory given by OUT (default: ./out). Run it from the
+# root of a Sunlight checkout with the patch applied:
+#
+#     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency replay anchor]
+#
+# Without arguments every group runs (about an hour on two cores; the height-25
+# tree of tall_test.go is separate, see the README). REPLAY must be the
+# absolute path of the file written by analysis/make_replay_logs.py.
+# summarize.py turns the results into the *_summary.csv files.
+set -u
+OUT=${OUT:-$PWD/out}; mkdir -p "$OUT"
+groups=${*:-alloc faults latency replay anchor}
+run() { # run <output file> <package> <test> [VAR=value ...]
+  local out=$1 pkg=$2 test=$3; shift 3
+  env LMS_EXP=1 "$@" go test "$pkg" -run "^$test\$" -count=1 -v -timeout 240m | grep '^{' >> "$out"
+}
+for g in $groups; do case $g in
+alloc)
+  rm -f "$OUT"/allocator_processes.jsonl "$OUT"/allocator_cost.jsonl
+  run "$OUT"/allocator_processes.jsonl ./internal/hbs/ TestFileAllocatorProcesses HBS_ALLOC_PROCS=8
+  run "$OUT"/allocator_cost.jsonl ./internal/witness/ TestAllocatorCost ;;
+faults)
+  rm -f "$OUT"/fault_experiment*.jsonl
+  run "$OUT"/fault_experiment.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5
+  run "$OUT"/fault_experiment_hss.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss
+  run "$OUT"/fault_experiment_anchor.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss LMS_ANCHOR=1 ;;
+latency)
+  rm -f "$OUT"/latency_sessions.jsonl
+  for s in 1 2 3 4 5; do
+    f="$OUT"/latency_session_$s.tmp; rm -f "$f"
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_TALL=1
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_VERIFY=1
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite LMS_VERIFY=1
+    sed "s/^{/{\"session\":$s,/" "$f" >> "$OUT"/latency_sessions.jsonl; rm -f "$f"
+  done ;;
+replay)
+  rm -f "$OUT"/workload_replay.jsonl
+  : "${REPLAY:?set REPLAY to the absolute path of replay_logs.json}"
+  run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=64
+  run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=16 ;;
+anchor)
+  rm -f "$OUT"/anchor_client.jsonl
+  run "$OUT"/anchor_client.jsonl ./internal/witness/ TestAnchorClient ;;
+esac; done

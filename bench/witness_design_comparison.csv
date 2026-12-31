@@ -1,8 +1,0 @@
-design,cosig_bytes,checkpoint_16_witnesses_B,upfront_keygen_core_hours,per_log_onboarding_core_min,per_log_years_at_5min,one_witness_key
-D0 ML-DSA-44 (spec default),2420,55841,0.0,0.0,unbounded,yes
-"D1 single LMS tree H=25, shared counter",1260,31073,20.0,0.0,shared 2^25,yes
-D2 per-log LMS keys h=20,1140,28513,0.0,37.5,9.98,no (L keys)
-"D3 log-scoped sectors, H=25 s=20 (w8)",1260,31073,20.0,0.0,9.98,yes
-"D3b log-scoped sectors, H=25 s=20 (w4)",1860,43873,2.46,0.0,9.98,yes
-D4 log-scoped HSS h1=10 / h2=20 (w8),2092,48865,0.0,37.5,9.98,yes
-D4b log-scoped HSS h1=10 / h2=15 (w8),1972,46305,0.0,1.2,0.31,yes

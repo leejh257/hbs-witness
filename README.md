@@ -6,13 +6,13 @@ Transparency-Log Witnesses: A Workload-Driven Design and Its Implementation*.
 | Directory | Contents |
 |---|---|
 | `sunlight-patch/` | Patch against the Sunlight witness (commit in `SUNLIGHT_COMMIT`): LMS and two-level HSS in Go (`internal/hbs`), the hash-based cosigner, the leaf-state policies (`cas`, `reserve`, `local`), reuse within a freshness window, the per-log rate limit, anchor mode, and the tests and experiments. |
-| `emulator/` | Discrete-event emulator of a witness under crash, ambiguous-commit, replica and snapshot-restore faults, with its result tables. |
+| `emulator/` | Discrete-event emulator of a witness under crash, ambiguous-commit, replica and snapshot-restore faults. The pipeline runs it; its results for the paper are `analysis/out_14d/emulator_observed.csv` and `emulator_block_sweep.csv`. |
 | `collector/` | The script that scraped a public witness's metrics and polled the Rekor log. |
 | `data/witness-14d/` | Raw collector output, 15 to 29 December 2026 (gzip). |
 | `analysis/` | `pipeline.py`, which turns the raw data into every workload table, figure and number of the paper; `out_14d/` holds its output. |
 | `model/` | TLA+ specification of leaf selection (`Witness.tla`), the script that runs TLC on every policy and fault set (`run.py`) and its result table. |
-| `bench/` | Signature size and speed benchmarks (liboqs, reference LMS) and cross-validation vectors. |
-| `results/prototype/` | Fault-injection, latency, tree-generation and workload-replay results from the patched witness. |
+| `bench/` | Signature size and speed: `liboqs_benchmark.csv` (ML-DSA, SLH-DSA, XMSS and liboqs LMS, from `oqsbench.c`) and `lms_benchmark.csv` (our C implementation of LMS, `lmsbench.c`); `cross_validate.py` and its result `cross_validation.csv`; two vector sets made by the C implementation. |
+| `results/prototype/` | Results from the patched witness (allocator, fault injection, latency, anchor check, workload replay, height-25 tree), the script that runs the experiments (`run_experiments.sh`) and the one that writes the `*_summary.csv` files (`summarize.py`). |
 
 ## Patched witness
 
@@ -21,24 +21,48 @@ Transparency-Log Witnesses: A Workload-Driven Design and Its Implementation*.
     git apply ../sunlight-patch/sunlight-lms-witness.patch
     go test ./internal/hbs/ ./internal/witness/
 
-Experiments (each prints JSON lines):
+The prototype is driven by these tests. The LMS settings are fields of the witness
+package's `Config`; they are not wired into the configuration file of the `sunlight`
+command.
 
-    # fault injection: policies x faults        (add LMS_KEY=hss or LMS_ANCHOR=1)
-    LMS_EXP=1 go test ./internal/witness/ -run 'TestLMSExperiment$' -count=1 -v
-    # response size and latency                 (LMS_STORE=sqlite: durable store; LMS_VERIFY=1: verify before release)
-    LMS_EXP=1 go test ./internal/witness/ -run 'TestLMSLatency$' -count=1 -v
-    # client check for anchor mode: proof size and time on a million-entry log
-    LMS_EXP=1 go test ./internal/witness/ -run 'TestAnchorClient$' -count=1 -v
-    # cost of one block at the durable allocator
-    LMS_EXP=1 go test ./internal/witness/ -run 'TestAllocatorCost$' -count=1 -v
-    # single tree of height 25 (about 40 minutes and more than 4 GB on two cores)
-    LMS_H25=1 GOMEMLIMIT=6GiB go test ./internal/hbs/ -run 'TestTallTree$' -count=1 -timeout 180m -v
-    # replay of the measured workload (about ten minutes)
-    python3 ../analysis/make_replay_logs.py ../analysis/out_14d/per_log_rates.csv replay_logs.json
-    LMS_REPLAY=replay_logs.json LMS_REPLAY_BLOCK=64 go test ./internal/witness/ \
-        -run 'TestLMSReplay$' -count=1 -timeout 120m -v
+All experiments of the paper, from the root of the patched checkout (about an hour and a
+half on two cores; paths must be absolute, because `go test` runs in the package directory):
 
+    python3 /abs/hbs-witness/analysis/make_replay_logs.py \
+        /abs/hbs-witness/analysis/out_14d/per_log_rates.csv /abs/replay_logs.json
+    OUT=/abs/out REPLAY=/abs/replay_logs.json bash /abs/hbs-witness/results/prototype/run_experiments.sh
+    cp /abs/hbs-witness/results/prototype/summarize.py /abs/out/ && python3 /abs/out/summarize.py
+
+`run_experiments.sh` takes group names to run a part: `alloc faults latency replay anchor`.
 `replay_logs.json` lists `{"origin", "signed", "grow", "busy"}` with rates per day.
+What each group runs, and the variables the tests read:
+
+| Group | Test | Variables |
+|---|---|---|
+| `alloc` | `TestFileAllocatorProcesses` (`internal/hbs`): several OS processes draw blocks from one allocator file | `HBS_ALLOC_PROCS` (8) |
+| `alloc` | `TestAllocatorCost`: time of one durable block allocation | `LMS_ALLOC_DIR` selects the volume |
+| `faults` | `TestLMSExperiment`: policies x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode) |
+| `latency` | `TestLMSLatency`: response size and latency per configuration, five sessions | `LMS_LAT_REPS`, `LMS_LAT_N` (2,000; 300 with SQLite), `LMS_STORE=sqlite`, `LMS_VERIFY=1` (verify before release), `LMS_TALL=1` (adds the height-20 tree) |
+| `replay` | `TestLMSReplay`: the measured workload | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 16), `LMS_REPLAY_RESTARTS` |
+| `anchor` | `TestAnchorClient`: proof size and time of the client check on a million-entry log | |
+
+Every experiment uses the durable allocator (a file under a lock, fsynced) and keeps the
+root records of the two-level key on disk; `LMS_ALLOC=mem` and `LMS_KEYDIR=mem` switch back
+to memory. The replicas of the fault experiments are two witness instances in one test
+process that share the store, each with its own handle on the allocator file.
+
+The single tree of height 25 is separate (about 40 minutes and more than 4 GB on two cores;
+`LMS_H25_W=8` selects w=8, which we did not run):
+
+    LMS_H25=1 GOMEMLIMIT=6GiB go test ./internal/hbs/ -run 'TestTallTree$' -count=1 -timeout 180m -v
+
+Our results were measured on a shared virtual machine with two cores of an Intel Xeon at
+2.3 GHz and a virtual disk.
+
+Cross-validation against pyhsslms (`pip install pyhsslms`) and the C implementation:
+
+    cc -O2 -o /abs/lmsbench bench/lmsbench.c -lcrypto
+    python3 bench/cross_validate.py /abs/sunlight /abs/lmsbench > cross_validation.csv
 
 The hash-based cosignature uses private-use signature type bytes (0x7e for LMS, 0x7d for
 HSS). It is a research prototype and not a C2SP-specified cosignature.
