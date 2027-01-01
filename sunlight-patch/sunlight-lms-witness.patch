@@ -690,10 +690,10 @@ index 0000000..14f652c
 +}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..942b66e
+index 0000000..3d74b11
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,347 @@
 +package hbs
 +
 +import (
@@ -846,6 +846,11 @@ index 0000000..942b66e
 +// first signature is recorded, in memory and in Dir, and every later use
 +// compares the public key with the recorded one before anything is signed, so
 +// that top leaf t signs one value only, also when a tree is recomputed wrongly.
++// testingOnlyBeforeRecord, if set, runs after a computation has found no
++// record and signed, and before it creates its own record: the window in
++// which a second process can record the same tree.
++var testingOnlyBeforeRecord func()
++
 +func (k *HSSKey) certify(t uint32, pub []byte) ([]byte, error) {
 +	k.mu.Lock()
 +	defer k.mu.Unlock()
@@ -889,6 +894,9 @@ index 0000000..942b66e
 +		// The record is linked into place, never renamed over another: if
 +		// a second process has recorded this tree in the meantime, its
 +		// record stands, and the root computed here must agree with it.
++		if testingOnlyBeforeRecord != nil {
++			testingOnlyBeforeRecord()
++		}
 +		if err := createFileSync(k.certFile(t), c); os.IsExist(err) {
 +			old, err := os.ReadFile(k.certFile(t))
 +			if err != nil {
@@ -1035,10 +1043,10 @@ index 0000000..942b66e
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..63084ef
+index 0000000..5191c5a
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,417 @@
 +package hbs
 +
 +import (
@@ -1397,6 +1405,63 @@ index 0000000..63084ef
 +	again := &FileAllocator{Path: hosts[0].a.Path, Size: 64, Limit: 4096, KeyID: id}
 +	if _, err := again.Alloc(); !errors.Is(err, ErrExhausted) {
 +		t.Fatalf("exhausted range handed out a block: %v", err)
++	}
++}
++
++// TestRootRecordRace forces the interleaving of two processes that compute the
++// same new bottom tree: the second finds no record, signs, and meets the
++// record of the first only when it tries to create its own. The first record
++// must stand; the second computation may use its signature only if its root
++// is the recorded one.
++func TestRootRecordRace(t *testing.T) {
++	var I [16]byte
++	seed := bytes.Repeat([]byte{9}, 32)
++	dir := t.TempDir()
++	open := func() *HSSKey {
++		k, err := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++		if err != nil {
++			t.Fatal(err)
++		}
++		k.Dir = dir
++		return k
++	}
++	defer func() { testingOnlyBeforeRecord = nil }()
++	good, faulty := bytes.Repeat([]byte{1}, 28), bytes.Repeat([]byte{2}, 28)
++
++	// Both computations agree: the later one returns the recorded signature.
++	first, second := open(), open()
++	var sigFirst []byte
++	testingOnlyBeforeRecord = func() {
++		testingOnlyBeforeRecord = nil
++		var err error
++		if sigFirst, err = first.certify(3, good); err != nil {
++			t.Fatal(err)
++		}
++	}
++	sig, err := second.certify(3, good)
++	if err != nil || !bytes.Equal(sig, sigFirst) {
++		t.Fatalf("agreeing computations: err = %v, same signature = %v", err, bytes.Equal(sig, sigFirst))
++	}
++
++	// The later computation has a different root: its signature is not used,
++	// and the record of the first stands.
++	first, second = open(), open()
++	testingOnlyBeforeRecord = func() {
++		testingOnlyBeforeRecord = nil
++		var err error
++		if sigFirst, err = first.certify(4, good); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if sig, err := second.certify(4, faulty); err != ErrRootMismatch || sig != nil {
++		t.Fatalf("conflicting computations: err = %v, signature returned = %v", err, sig != nil)
++	}
++	rec, err := os.ReadFile(first.certFile(4))
++	if err != nil || !bytes.Equal(rec, append(append([]byte(nil), good...), sigFirst...)) {
++		t.Fatalf("the first record does not stand: %v", err)
++	}
++	if _, err := second.certify(4, faulty); err != ErrRootMismatch {
++		t.Fatalf("second attempt: err = %v, want ErrRootMismatch", err)
 +	}
 +}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
@@ -1986,10 +2051,10 @@ index 0000000..9643396
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..359aab4
+index 0000000..ae34589
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1460 @@
+@@ -0,0 +1,1467 @@
 +package witness
 +
 +import (
@@ -2692,8 +2757,11 @@ index 0000000..359aab4
 +	}
 +	o := &releaseOracle{byLeaf: map[uint32][]byte{}, v: hbs.NewVerifierAlg("example.com/witness", s.key.Alg(), s.key.PublicKey())}
 +
++	// "ha-restore" combines the two: two replicas, and a restore on the way.
++	restoring := fault == "restore" || fault == "ha-restore"
++	concurrent := fault == "ha" || fault == "ha-restore"
 +	nInst := 1
-+	if fault == "ha" {
++	if concurrent {
 +		nInst = 2
 +	}
 +	// Each process of the "local" policy has its own counter file, which it
@@ -2785,7 +2853,7 @@ index 0000000..359aab4
 +		res.Reused += ru
 +	}
 +	for step := 0; step < steps; step++ {
-+		if fault == "restore" && step == steps*3/10 {
++		if restoring && step == steps*3/10 {
 +			snap = s.snapshot()
 +			for _, l := range locals {
 +				b, err := os.ReadFile(l.Path)
@@ -2795,7 +2863,7 @@ index 0000000..359aab4
 +				snapLocals = append(snapLocals, b)
 +			}
 +		}
-+		if fault == "restore" && step == steps*6/10 {
++		if restoring && step == steps*6/10 {
 +			// Restore all witness storage from the older backup, and restart.
 +			s.restore(snap)
 +			for i := range ws {
@@ -2838,7 +2906,7 @@ index 0000000..359aab4
 +			continue
 +		}
 +		old := known[li]
-+		if fault == "ha" && rng.Float64() < 0.2 {
++		if concurrent && rng.Float64() < 0.2 {
 +			// The same request reaches both instances at once.
 +			var wg sync.WaitGroup
 +			for i := range ws {
@@ -2885,7 +2953,11 @@ index 0000000..359aab4
 +		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
 +			continue // anchor mode needs the reserve policy
 +		}
-+		for _, fault := range []string{"none", "crash", "ha", "restore"} {
++		faults := []string{"none", "crash", "ha", "restore"}
++		if f := os.Getenv("LMS_FAULTS"); f != "" {
++			faults = strings.Split(f, ",") // e.g. ha-restore: two replicas and a restore
++		}
++		for _, fault := range faults {
 +			for r := 0; r < reps; r++ {
 +				res := runScenario(t, policy, fault, steps, uint64(r+1))
 +				enc.Encode(struct {

@@ -41,7 +41,7 @@ What each group runs, and the variables the tests read:
 |---|---|---|
 | `alloc` | `TestFileAllocatorProcesses` (`internal/hbs`): several OS processes draw blocks from one allocator file | `HBS_ALLOC_PROCS` (8) |
 | `alloc` | `TestAllocatorCost`: time of one durable block allocation | `LMS_ALLOC_DIR` selects the volume |
-| `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode), `LMS_BLOCK` (leaves per block, 64), `LMS_EXT=1` (the baselines `local` and `sector` with their counter files left out of the restore; results in `fault_experiment_ext.jsonl`), `LMS_RANGE=1` (`range`: reservation with one allocator file per replica over a fixed half of the key; results in `fault_experiment_range.jsonl`) |
+| `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode), `LMS_BLOCK` (leaves per block, 64), `LMS_EXT=1` (the baselines `local` and `sector` with their counter files left out of the restore; results in `fault_experiment_ext.jsonl`), `LMS_RANGE=1` (`range`: reservation with one allocator file per replica over a fixed half of the key; results in `fault_experiment_range.jsonl`), `LMS_FAULTS=ha-restore` (two replicas and a restore in the same run, for every configuration; results in `fault_experiment_harestore.jsonl`) |
 | `latency` | `TestLMSLatency`: response size and latency per configuration, five sessions | `LMS_LAT_REPS`, `LMS_LAT_N` (2,000; 300 with SQLite), `LMS_STORE=sqlite`, `LMS_VERIFY=1` (verify before release), `LMS_TALL=1` (adds the height-20 tree) |
 | `range` | `TestLMSLatency` for the three ways of keeping the state of a single tree (`reserve`, `sector`, `range`), five sessions of their own; results in `latency_range_sessions.jsonl` | `LMS_LAT_MODES` (parts of mode names, separated by semicolons) |
 | `replay` | `TestLMSReplay`: the measured workload, three runs | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 256), `LMS_REPLAY_MININTV` (rate limit in seconds; 60, and one run without), `LMS_REPLAY_RESTARTS` |
@@ -52,7 +52,7 @@ key on disk; `LMS_ALLOC=mem` and `LMS_KEYDIR=mem` switch back
 to memory. The replicas of the fault experiments are two witness instances in one test
 process that share the store, each with its own handle on the allocator file.
 
-The allocator is a file that is created once for a key (`hbs.CreateFileAllocator`, or `hbs.CreateFileAllocatorAt` for a range of the key that belongs to one host; `TestFileAllocatorRanges` checks two such ranges on one machine), names
+The allocator is a file that is created once for a key (`hbs.CreateFileAllocator`, or `hbs.CreateFileAllocatorAt` for a range of the key that belongs to one host; `TestFileAllocatorRanges` checks two such ranges on one machine; `TestRootRecordRace` forces the interleaving of two processes that record the same new bottom tree), names
 the key and carries a checksum. It is updated under an exclusive lock (flock; Linux, macOS
 and the BSDs) with fsync and an atomic rename. A missing, foreign or damaged file is an
 error and never a fresh start; do not delete the `.lock` file while a witness runs. Under

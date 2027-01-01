@@ -32,7 +32,11 @@ faults)
   # the baselines local and sector with their counter files outside the backup
   run "$OUT"/fault_experiment_ext.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_EXT=1
   # reservation inside a fixed range of the key per replica
-  run "$OUT"/fault_experiment_range.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_RANGE=1 ;;
+  run "$OUT"/fault_experiment_range.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_RANGE=1
+  # two replicas and a restore in the same run, for every configuration
+  run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore
+  run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore LMS_EXT=1
+  run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore LMS_RANGE=1 ;;
 latency)
   rm -f "$OUT"/latency_sessions.jsonl
   for s in 1 2 3 4 5; do
