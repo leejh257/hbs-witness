@@ -5,7 +5,7 @@
 #
 #     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency replay anchor]
 #
-# Without arguments every group runs (about two hours on two cores; the height-25
+# Without arguments every group runs (about one hour on two cores; the height-25
 # tree of tall_test.go is separate, see the README). REPLAY must be the
 # absolute path of the file written by analysis/make_replay_logs.py.
 # summarize.py turns the results into the *_summary.csv files.
@@ -28,7 +28,9 @@ faults)
   rm -f "$OUT"/fault_experiment*.jsonl
   run "$OUT"/fault_experiment.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5
   run "$OUT"/fault_experiment_hss.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss
-  run "$OUT"/fault_experiment_anchor.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss LMS_ANCHOR=1 ;;
+  run "$OUT"/fault_experiment_anchor.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss LMS_ANCHOR=1
+  # the baselines local and sector with their counter files outside the backup
+  run "$OUT"/fault_experiment_ext.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_EXT=1 ;;
 latency)
   rm -f "$OUT"/latency_sessions.jsonl
   for s in 1 2 3 4 5; do

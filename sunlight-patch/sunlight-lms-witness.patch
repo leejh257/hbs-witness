@@ -161,10 +161,10 @@ index 0000000..2f7ab3b
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..12e822d
+index 0000000..14f652c
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,523 @@
 +package hbs
 +
 +import (
@@ -472,6 +472,14 @@ index 0000000..12e822d
 +// CreateFileAllocator creates the allocator file for a new key, at leaf 0. It
 +// fails if the file exists.
 +func CreateFileAllocator(path string, keyID []byte) error {
++	return CreateFileAllocatorAt(path, keyID, 0)
++}
++
++// CreateFileAllocatorAt creates an allocator file whose first block starts at
++// leaf first. With the Limit of the FileAllocator that uses the file, this
++// gives one host the range [first, Limit) of a key: hosts with disjoint ranges
++// need no common counter.
++func CreateFileAllocatorAt(path string, keyID []byte, first uint32) error {
 +	if len(keyID) == 0 {
 +		return errors.New("hbs: allocator file needs a key identifier")
 +	}
@@ -483,7 +491,7 @@ index 0000000..12e822d
 +	}
 +	tmp := f.Name()
 +	defer os.Remove(tmp)
-+	if _, err := f.Write(formatAlloc(keyID, 0)); err != nil {
++	if _, err := f.Write(formatAlloc(keyID, uint64(first))); err != nil {
 +		f.Close()
 +		return err
 +	}
@@ -648,12 +656,44 @@ index 0000000..12e822d
 +	}
 +	return out
 +}
++
++// createFileSync creates path with the given content and returns only after
++// the content and the directory entry are on stable storage. It fails with an
++// error for which os.IsExist holds if path exists.
++func createFileSync(path string, data []byte) error {
++	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new*")
++	if err != nil {
++		return err
++	}
++	tmp := f.Name()
++	defer os.Remove(tmp)
++	if _, err := f.Write(data); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Sync(); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := os.Link(tmp, path); err != nil {
++		return err
++	}
++	d, err := os.Open(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
++}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..def3cc6
+index 0000000..942b66e
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,339 @@
 +package hbs
 +
 +import (
@@ -846,7 +886,18 @@ index 0000000..def3cc6
 +	if k.Dir != "" {
 +		// The record must be durable before the signature that it covers can
 +		// leave the process.
-+		if err := writeFileSync(k.certFile(t), c); err != nil {
++		// The record is linked into place, never renamed over another: if
++		// a second process has recorded this tree in the meantime, its
++		// record stands, and the root computed here must agree with it.
++		if err := createFileSync(k.certFile(t), c); os.IsExist(err) {
++			old, err := os.ReadFile(k.certFile(t))
++			if err != nil {
++				return nil, err
++			}
++			if !bytes.Equal(old, c) {
++				return nil, ErrRootMismatch
++			}
++		} else if err != nil {
 +			return nil, err
 +		}
 +	}
@@ -984,10 +1035,10 @@ index 0000000..def3cc6
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..a1ee263
+index 0000000..63084ef
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,360 @@
 +package hbs
 +
 +import (
@@ -1298,6 +1349,54 @@ index 0000000..a1ee263
 +	}
 +	if ts, ok := FindAnchorMark(append(note, mark...), name, 0x01020304); !ok || ts.Unix() != 1700000000 {
 +		t.Fatal("mark not found")
++	}
++}
++
++// TestFileAllocatorRanges gives two hosts disjoint ranges of one key, each
++// with an allocator file of its own, and checks that their blocks stay inside
++// their ranges, do not overlap, and end at the range's limit.
++func TestFileAllocatorRanges(t *testing.T) {
++	id := []byte("rangekey")
++	type host struct {
++		a          *FileAllocator
++		first, end uint32
++	}
++	var hosts []host
++	for i, r := range [][2]uint32{{0, 4096}, {4096, 8192}} {
++		path := filepath.Join(t.TempDir(), fmt.Sprintf("alloc-%d", i))
++		if err := CreateFileAllocatorAt(path, id, r[0]); err != nil {
++			t.Fatal(err)
++		}
++		hosts = append(hosts, host{&FileAllocator{Path: path, Size: 64, Limit: r[1], KeyID: id}, r[0], r[1]})
++	}
++	seen := map[uint32]int{}
++	for i, h := range hosts {
++		n := 0
++		for {
++			b, err := h.a.Alloc()
++			if err != nil {
++				if !errors.Is(err, ErrExhausted) {
++					t.Fatal(err)
++				}
++				break
++			}
++			if b < h.first || b+64 > h.end {
++				t.Fatalf("host %d: block %d outside [%d, %d)", i, b, h.first, h.end)
++			}
++			if j, ok := seen[b]; ok {
++				t.Fatalf("block %d given to hosts %d and %d", b, j, i)
++			}
++			seen[b] = i
++			n++
++		}
++		if n != 64 {
++			t.Fatalf("host %d: %d blocks, want 64", i, n)
++		}
++	}
++	// A restarted allocator on the first host continues in its own range.
++	again := &FileAllocator{Path: hosts[0].a.Path, Size: 64, Limit: 4096, KeyID: id}
++	if _, err := again.Alloc(); !errors.Is(err, ErrExhausted) {
++		t.Fatalf("exhausted range handed out a block: %v", err)
 +	}
 +}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
@@ -1887,10 +1986,10 @@ index 0000000..9643396
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..cab9b24
+index 0000000..0aba139
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1382 @@
 +package witness
 +
 +import (
@@ -2517,6 +2616,11 @@ index 0000000..cab9b24
 +}
 +
 +func runScenario(t *testing.T, policy, fault string, steps int, seed uint64) expResult {
++	// "local-ext" and "sector-ext" are local and sector with their counter
++	// files outside the backup: a restore does not bring the files back.
++	name := policy
++	policy = strings.TrimSuffix(policy, "-ext")
++	counterInBackup := name == policy
 +	rng := mrand.New(mrand.NewPCG(seed, 7))
 +	// Three logs: growing on almost every request, sometimes, and rarely
 +	// (the patterns seen at a public witness: CT-like, Sigsum-like, idle).
@@ -2528,6 +2632,11 @@ index 0000000..cab9b24
 +	s := newLMSSetup(t, policy, logs)
 +	s.useFileAlloc(t)
 +	s.sector = 1024
++	// Blocks of 64 leaves, as in the reference configuration (LMS_BLOCK to change).
++	s.alloc.Size = 64
++	if n, _ := strconv.Atoi(os.Getenv("LMS_BLOCK")); n > 0 {
++		s.alloc.Size = uint32(n)
++	}
 +	if os.Getenv("LMS_ANCHOR") != "" {
 +		// The fastest-growing log is cosigned in anchor mode.
 +		s.anchor = map[string]bool{logs[0].origin: true}
@@ -2593,7 +2702,7 @@ index 0000000..cab9b24
 +	known := make([]int64, len(logs)) // each log's view of the witness's size
 +	var snap map[[32]byte][]byte
 +	var snapLocals [][]byte
-+	res := expResult{Policy: policy, Fault: fault}
++	res := expResult{Policy: name, Fault: fault}
 +	var mu sync.Mutex
 +	// send behaves like a log's client: on 409 it retries once from the size
 +	// that the witness reported, and it remembers the size the witness accepted.
@@ -2644,7 +2753,9 @@ index 0000000..cab9b24
 +			s.restore(snap)
 +			for i := range ws {
 +				collect(ws[i])
-+				if snapLocals[i] == nil {
++				if !counterInBackup {
++					// The counter file is not part of what is restored.
++				} else if snapLocals[i] == nil {
 +					os.Remove(locals[i].Path)
 +				} else if err := os.WriteFile(locals[i].Path, snapLocals[i], 0o600); err != nil {
 +					t.Fatal(err)
@@ -2708,7 +2819,12 @@ index 0000000..cab9b24
 +	}
 +	lmsKey(t)
 +	enc := json.NewEncoder(os.Stdout)
-+	for _, policy := range []string{"local", "sector", "cas", "reserve"} {
++	policies := []string{"local", "sector", "cas", "reserve"}
++	if os.Getenv("LMS_EXT") != "" {
++		// The baselines with their counter files kept outside the backup.
++		policies = []string{"local-ext", "sector-ext"}
++	}
++	for _, policy := range policies {
 +		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
 +			continue // anchor mode needs the reserve policy
 +		}
@@ -2757,6 +2873,8 @@ index 0000000..cab9b24
 +		{"Ed25519+ML-DSA-44+LMS H15 w4 (add, reserve)", "reserve", false, lms15(w4), 0},
 +		{"Ed25519+LMS H15 w4 (replace)", "cas", true, lms15(w4), 0},
 +		{"Ed25519+LMS H15 w8 (replace)", "cas", true, lms15(w8), 0},
++		{"Ed25519+LMS H15 w4 (replace, sector)", "sector", true, lms15(w4), 0},
++		{"Ed25519+LMS H15 w4 (replace, reserve)", "reserve", true, lms15(w4), 0},
 +		{"Ed25519+HSS H10+H15 w4 (replace)", "reserve", true, hss(w4), 0},
 +		{"Ed25519+HSS H10+H15 w8 (replace)", "reserve", true, hss(w8), 0},
 +		{"Ed25519+ML-DSA-44+HSS H10+H15 w8 (add)", "reserve", false, hss(w8), 0},
@@ -2810,7 +2928,17 @@ index 0000000..cab9b24
 +				s.anchor = map[string]bool{l.origin: true}
 +				s.anchorIntv = m.anchor
 +			}
-+			w := s.start(t, nil, m.key != nil)
++			var local *LocalLeafStore
++			if m.policy == "sector" {
++				// The static-sector baseline: a counter file, written and
++				// synced before every signature.
++				var err error
++				if local, err = NewLocalLeafStore(filepath.Join(t.TempDir(), "leaves.json")); err != nil {
++					t.Fatal(err)
++				}
++				local.Replica, local.Replicas = 0, 1
++			}
++			w := s.start(t, local, m.key != nil)
 +			clock := time.Now()
 +			if m.anchor > 0 {
 +				w.s3.Now = func() time.Time { return clock }

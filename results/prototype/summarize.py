@@ -59,7 +59,7 @@ def latency():
     return out
 
 tot = 0
-for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor"]:
+for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext"]:
     rows = fault(n)
     v = sum(r["Verified"] for r in rows)
     print(n, "runs", len(rows), "verified", v, "bad", sum(r["BadSigs"] for r in rows))

@@ -1,5 +1,5 @@
 policy,fault,reps,requests,lms_signed,lms_reused_M2,leaves_used,violations,runs_with_violation,cosigs_verified,bad_sigs,crashes,block_allocs
-reserve,none,5,7500,2152,4198,2152,0,0,2152,0,0,10
-reserve,crash,5,7500,2114,4177,2114,0,0,2114,0,141,140
-reserve,ha,5,10082,2271,3775,2271,0,0,2271,0,0,20
-reserve,restore,5,7515,2140,4191,2140,0,0,2140,0,0,12
+reserve,none,5,7500,2104,4201,2104,0,0,2104,0,0,35
+reserve,crash,5,7500,2075,4171,2075,0,0,2075,0,141,140
+reserve,ha,5,9914,2212,3559,2212,0,0,2212,0,0,50
+reserve,restore,5,7515,2188,4193,2188,0,0,2188,0,0,40
