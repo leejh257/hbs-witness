@@ -50,7 +50,7 @@ CONSTANTS
     rows.append(dict(case=name, policy=pol, processes=procs, invariants=" and ".join(invs),
                      result="holds" if ok else f"violated ({viol.group(1)})",
                      distinct_states=m.group(2) if m else "", depth=depth.group(1) if depth else "",
-                     counterexample_steps=trace))
+                     counterexample_states=trace))
     print(rows[-1])
     shutil.rmtree(d)
 with open(os.path.join(here, "model_check.csv"), "w", newline="") as f:

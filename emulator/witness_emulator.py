@@ -12,8 +12,10 @@ State-handling policies
   A_after   : leaf counter in a local file, written AFTER the cosignature is released
   B_before  : leaf counter in a local file, written BEFORE signing (store-callback style)
   C_cas     : leaf counter inside the same CAS record as the checkpoint (M1)
-  D_cas_res : C_cas + reservation blocks from a global monotonic allocator kept outside
-              the rollback domain; every process start takes a fresh block (RFC 10033 5.9)
+  D_cas_res : reservation: every process takes blocks of leaves, for all its logs, from a
+              global monotonic allocator kept outside the rollback domain, and holds its
+              position in the block in memory only (RFC 10033 5.9); the checkpoint is
+              still committed by CAS before release
 
 Optional request handling
   M2 idempotent : a request that does not grow the tree gets the stored cosignature back
@@ -54,7 +56,7 @@ class Witness:
         self.localfile = [{}, {}]  # per instance: log -> next leaf (A/B)
         self.cache = [{}, {}]      # per instance: in-memory working state, log -> next leaf
         self.alloc_next = 0        # global monotonic block allocator (never rolled back)
-        self.inst_block = [{}, {}] # D: per instance per log -> (block, offset) taken at process start
+        self.inst_block = [None, None]  # D: per instance -> [block, offset], for all logs
         self.released = {}         # (log, leaf) -> message
         self.violations = 0
         self.leaves_used = set()
@@ -75,7 +77,7 @@ class Witness:
         for i in (0, 1): self.restart(i)
     def restart(self, i):
         self.cache[i] = {}
-        self.inst_block[i] = {}
+        self.inst_block[i] = None
 
     def _release(self, log, leaf, msg):
         key = (log, leaf)
@@ -112,10 +114,11 @@ class Witness:
         elif P == "C_cas":
             leaf = rec["leaf"]
         elif P == "D_cas_res":
-            ib = self.inst_block[i].get(log)
+            ib = self.inst_block[i]
             if ib is None or ib[1] >= cfg.block_size:
-                ib = [self._take_block(), 0]; self.inst_block[i][log] = ib
+                ib = [self._take_block(), 0]; self.inst_block[i] = ib
             leaf = ib[0] * cfg.block_size + ib[1]
+            ib[1] += 1                                     # the leaf is spent before it signs
         if crash_step == 0: self.restart(i); return "crash"
         # ---- sign (in memory) ----
         if crash_step == 1: self.restart(i); return "crash"
@@ -130,7 +133,6 @@ class Witness:
             if self.backend.get(log, {"size": 0, "cosig_msg": None, "leaf": 0, "t_last": -1e18}) != rec:
                 return "conflict"
             self.backend[log] = new
-            if P == "D_cas_res": self.inst_block[i][log][1] += 1
             if rng.random() < cfg.p_ambiguous:
                 self.cache[i].pop(log, None); return "ambiguous"     # persisted, but not released
         if crash_step == 2: self.restart(i); return "crash"

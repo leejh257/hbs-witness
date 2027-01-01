@@ -161,10 +161,10 @@ index 0000000..2f7ab3b
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..d0448c7
+index 0000000..3aca6c7
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,467 @@
 +package hbs
 +
 +import (
@@ -172,11 +172,14 @@ index 0000000..d0448c7
 +	"crypto/sha256"
 +	"encoding/base64"
 +	"encoding/binary"
++	"encoding/hex"
 +	"errors"
 +	"fmt"
++	"hash/crc32"
 +	"os"
 +	"path/filepath"
 +	"strconv"
++	"strings"
 +	"sync"
 +	"time"
 +
@@ -377,10 +380,25 @@ index 0000000..d0448c7
 +	BlockSize() uint32
 +}
 +
++// ErrExhausted is returned by an allocator that has no block left.
++var ErrExhausted = errors.New("hbs: key exhausted")
++
++// checkBlock reports whether the block [next, next+size) may be handed out.
++func checkBlock(next uint64, size, limit uint32) error {
++	if size == 0 {
++		return errors.New("hbs: allocator block size is zero")
++	}
++	end := next + uint64(size)
++	if end > 1<<32 || (limit != 0 && end > uint64(limit)) {
++		return ErrExhausted
++	}
++	return nil
++}
++
 +// MemAllocator is an Allocator for tests; it is never rolled back.
 +type MemAllocator struct {
 +	mu    sync.Mutex
-+	next  uint32
++	next  uint64
 +	Size  uint32
 +	Limit uint32
 +	Count int
@@ -390,13 +408,13 @@ index 0000000..d0448c7
 +func (a *MemAllocator) Alloc() (uint32, error) {
 +	a.mu.Lock()
 +	defer a.mu.Unlock()
-+	if a.Limit != 0 && a.next+a.Size > a.Limit {
-+		return 0, errors.New("hbs: key exhausted")
++	if err := checkBlock(a.next, a.Size, a.Limit); err != nil {
++		return 0, err
 +	}
 +	s := a.next
-+	a.next += a.Size
++	a.next += uint64(a.Size)
 +	a.Count++
-+	return s, nil
++	return uint32(s), nil
 +}
 +
 +// FileAllocator persists the next free leaf in a file. Alloc holds an exclusive
@@ -405,11 +423,93 @@ index 0000000..d0448c7
 +// is handed out. Processes on different hosts need an allocator that all of
 +// them reach (a hardware counter or a service); a file on a network file
 +// system is only as good as that file system's locks.
++//
++// The file must be created once, with CreateFileAllocator, when the key is
++// generated. A missing file is an error and never a fresh start: a volume that
++// is not mounted, or a file that was deleted, would otherwise hand out the
++// key's first leaves a second time. The file names the key it belongs to and
++// carries a checksum. The lock file must not be deleted while a witness runs.
 +type FileAllocator struct {
 +	mu    sync.Mutex
 +	Path  string
 +	Size  uint32
 +	Limit uint32
++	// KeyID, if set, must match the identifier recorded in the file.
++	KeyID []byte
++}
++
++// KeyID returns the identifier that allocator files record for a key.
++func KeyID(k Key) []byte {
++	h := sha256.Sum256(k.PublicKey())
++	return h[:8]
++}
++
++const allocMagic = "hbs-allocator-v1"
++
++func formatAlloc(keyID []byte, next uint64) []byte {
++	body := fmt.Sprintf("%s %x %d", allocMagic, keyID, next)
++	return []byte(fmt.Sprintf("%s %08x\n", body, crc32.ChecksumIEEE([]byte(body))))
++}
++
++func parseAlloc(b []byte) (keyID []byte, next uint64, err error) {
++	f := strings.Fields(string(b))
++	if len(f) != 4 || f[0] != allocMagic {
++		return nil, 0, errors.New("hbs: allocator file is malformed")
++	}
++	body := strings.Join(f[:3], " ")
++	if fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(body))) != f[3] {
++		return nil, 0, errors.New("hbs: allocator file fails its checksum")
++	}
++	if keyID, err = hex.DecodeString(f[1]); err != nil {
++		return nil, 0, errors.New("hbs: allocator file is malformed")
++	}
++	if next, err = strconv.ParseUint(f[2], 10, 33); err != nil || next > 1<<32 {
++		return nil, 0, errors.New("hbs: allocator file is malformed")
++	}
++	return keyID, next, nil
++}
++
++// CreateFileAllocator creates the allocator file for a new key, at leaf 0. It
++// fails if the file exists.
++func CreateFileAllocator(path string, keyID []byte) error {
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		return err
++	}
++	if _, err := f.Write(formatAlloc(keyID, 0)); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Sync(); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	d, err := os.Open(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
++}
++
++func (a *FileAllocator) read() (uint64, []byte, error) {
++	b, err := os.ReadFile(a.Path)
++	if os.IsNotExist(err) {
++		return 0, nil, fmt.Errorf("hbs: allocator file %s is missing; it is created once per key and a missing file is never treated as a new key", filepath.Base(a.Path))
++	} else if err != nil {
++		return 0, nil, err
++	}
++	id, next, err := parseAlloc(b)
++	if err != nil {
++		return 0, nil, err
++	}
++	if a.KeyID != nil && !bytes.Equal(id, a.KeyID) {
++		return 0, nil, errors.New("hbs: allocator file belongs to another key")
++	}
++	return next, id, nil
 +}
 +
 +func (a *FileAllocator) BlockSize() uint32 { return a.Size }
@@ -425,34 +525,23 @@ index 0000000..d0448c7
 +		return 0, err
 +	}
 +	defer unlockFile(lock)
-+	var next uint64
-+	if b, err := os.ReadFile(a.Path); err == nil {
-+		next, err = strconv.ParseUint(string(bytes.TrimSpace(b)), 10, 32)
-+		if err != nil {
-+			return 0, err
-+		}
-+	} else if !os.IsNotExist(err) {
++	next, id, err := a.read()
++	if err != nil {
 +		return 0, err
 +	}
-+	if a.Limit != 0 && next+uint64(a.Size) > uint64(a.Limit) {
-+		return 0, errors.New("hbs: key exhausted")
++	if err := checkBlock(next, a.Size, a.Limit); err != nil {
++		return 0, err
 +	}
-+	if err := writeFileSync(a.Path, []byte(strconv.FormatUint(next+uint64(a.Size), 10)+"\n")); err != nil {
++	if err := writeFileSync(a.Path, formatAlloc(id, next+uint64(a.Size))); err != nil {
 +		return 0, err
 +	}
 +	return uint32(next), nil
 +}
 +
 +// Next returns the first leaf that has not been handed out.
-+func (a *FileAllocator) Next() (uint32, error) {
-+	b, err := os.ReadFile(a.Path)
-+	if os.IsNotExist(err) {
-+		return 0, nil
-+	} else if err != nil {
-+		return 0, err
-+	}
-+	n, err := strconv.ParseUint(string(bytes.TrimSpace(b)), 10, 32)
-+	return uint32(n), err
++func (a *FileAllocator) Next() (uint64, error) {
++	next, _, err := a.read()
++	return next, err
 +}
 +
 +// writeFileSync replaces path by a file with the given content, and returns
@@ -526,12 +615,29 @@ index 0000000..d0448c7
 +	}
 +	return time.Time{}, false
 +}
++
++// StripAnchorMark returns the note without its anchor mark, for the copy of
++// the checkpoint that the witness publishes.
++func StripAnchorMark(note []byte, name string) []byte {
++	split := bytes.LastIndex(note, []byte("\n\n"))
++	if split < 0 {
++		return note
++	}
++	prefix := []byte("\u2014 " + anchorMarkName(name) + " ")
++	out := append([]byte(nil), note[:split+2]...)
++	for _, line := range bytes.SplitAfter(note[split+2:], []byte("\n")) {
++		if !bytes.HasPrefix(line, prefix) {
++			out = append(out, line...)
++		}
++	}
++	return out
++}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..ce035e8
+index 0000000..3791475
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,323 @@
 +package hbs
 +
 +import (
@@ -565,7 +671,7 @@ index 0000000..ce035e8
 +// tree sign the public keys of bottom LMS trees, and the leaves of the bottom
 +// trees sign messages. Leaf Q of the key is leaf Q mod 2^hb of bottom tree
 +// Q div 2^hb. Bottom trees are derived from the seed on demand and kept in
-+// memory; with CacheDir set, their nodes (public values) are also kept on disk,
++// memory; with Dir set, their nodes (public values) are also kept on disk,
 +// so a restarted process does not have to recompute a tree it still needs.
 +type HSSKey struct {
 +	top    *PrivateKey
@@ -694,12 +800,21 @@ index 0000000..ce035e8
 +		return c[len(pub):], nil
 +	}
 +	if k.Dir != "" {
-+		if c, err := os.ReadFile(k.certFile(t)); err == nil && len(c) > len(pub) {
++		c, err := os.ReadFile(k.certFile(t))
++		if err == nil {
++			// A record that exists is binding. One that is cut short or
++			// does not verify is an error, never a reason to sign again
++			// with this top leaf.
++			if len(c) <= len(pub) {
++				return nil, errors.New("hbs: bottom-root record is truncated")
++			}
 +			if !bytes.Equal(c[:len(pub)], pub) {
 +				return nil, ErrRootMismatch
 +			}
 +			k.topSig[t] = c
 +			return c[len(pub):], nil
++		} else if !os.IsNotExist(err) {
++			return nil, err
 +		}
 +	}
 +	s0, err := k.top.SignAt(t, pub)
@@ -848,15 +963,16 @@ index 0000000..ce035e8
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..4858d1f
+index 0000000..edcefc6
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,289 @@
 +package hbs
 +
 +import (
 +	"bytes"
 +	"encoding/json"
++	"errors"
 +	"fmt"
 +	"os"
 +	"os/exec"
@@ -922,6 +1038,19 @@ index 0000000..4858d1f
 +	if !bytes.Equal(a, b) || k2.Generated != 0 {
 +		t.Fatalf("restart: equal=%v generated=%d", bytes.Equal(a, b), k2.Generated)
 +	}
++	// A root record that is cut short is an error: the top leaf may already
++	// have signed, so it must not sign again.
++	cert, err := os.ReadFile(k.certFile(21))
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.WriteFile(k.certFile(21), cert[:10], 0o600)
++	kt, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++	kt.Dir = dir
++	if _, err := kt.SignAt(700, msg); err == nil {
++		t.Fatal("signed with a truncated root record")
++	}
++	os.WriteFile(k.certFile(21), cert, 0o600)
 +	// A damaged node file changes the bottom tree's root. The top leaf has
 +	// already signed the true root, so the key must refuse instead of signing
 +	// a second value with it.
@@ -1002,6 +1131,9 @@ index 0000000..4858d1f
 +		procs = v
 +	}
 +	path := filepath.Join(t.TempDir(), "alloc")
++	if err := CreateFileAllocator(path, []byte("test-key")); err != nil {
++		t.Fatal(err)
++	}
 +	var mu sync.Mutex
 +	seen := map[uint32]int{}
 +	var wg sync.WaitGroup
@@ -1056,12 +1188,72 @@ index 0000000..4858d1f
 +		}
 +	}
 +	next, err := (&FileAllocator{Path: path}).Next()
-+	if err != nil || next != uint32(total*size) {
++	if err != nil || next != uint64(total*size) {
 +		t.Fatalf("next free leaf %d (%v), want %d", next, err, total*size)
 +	}
 +	if os.Getenv("LMS_EXP") != "" {
 +		json.NewEncoder(os.Stdout).Encode(map[string]any{"os_processes": procs, "allocators_in_parent": 2,
 +			"allocations": total, "distinct_blocks": len(seen), "duplicates": 0, "seconds": time.Since(t0).Seconds()})
++	}
++}
++
++// TestFileAllocatorFailsClosed checks that the allocator never treats a
++// missing, foreign or damaged file as a new key, and rejects bad settings.
++func TestFileAllocatorFailsClosed(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "alloc")
++	id := []byte("key-0001")
++	a := &FileAllocator{Path: path, Size: 16, KeyID: id}
++	if _, err := a.Alloc(); err == nil {
++		t.Fatal("allocated from a missing file")
++	}
++	if err := CreateFileAllocator(path, id); err != nil {
++		t.Fatal(err)
++	}
++	if err := CreateFileAllocator(path, id); err == nil {
++		t.Fatal("created the file twice")
++	}
++	for want := uint32(0); want < 48; want += 16 {
++		if q, err := a.Alloc(); err != nil || q != want {
++			t.Fatalf("block %d: %d %v", want, q, err)
++		}
++	}
++	if _, err := (&FileAllocator{Path: path, Size: 16, KeyID: []byte("key-0002")}).Alloc(); err == nil {
++		t.Fatal("allocated for another key")
++	}
++	if _, err := (&FileAllocator{Path: path, Size: 0, KeyID: id}).Alloc(); err == nil {
++		t.Fatal("allocated a block of size zero")
++	}
++	if _, err := (&MemAllocator{Size: 0}).Alloc(); err == nil {
++		t.Fatal("allocated a block of size zero from memory")
++	}
++	// The volume is gone, or the file was deleted: an error, not leaf 0.
++	saved, _ := os.ReadFile(path)
++	os.Remove(path)
++	if _, err := a.Alloc(); err == nil {
++		t.Fatal("allocated after the file was deleted")
++	}
++	for _, bad := range [][]byte{nil, []byte("48\n"), saved[:len(saved)-3], bytes.Replace(saved, []byte(" 48 "), []byte(" 16 "), 1)} {
++		os.WriteFile(path, bad, 0o600)
++		if _, err := a.Alloc(); err == nil {
++			t.Fatalf("allocated from a damaged file %q", bad)
++		}
++	}
++	os.WriteFile(path, saved, 0o600)
++	if q, err := a.Alloc(); err != nil || q != 48 {
++		t.Fatalf("after repair: %d %v", q, err)
++	}
++	// The key's end and the end of the 32-bit leaf space.
++	if _, err := (&FileAllocator{Path: path, Size: 16, Limit: 70, KeyID: id}).Alloc(); !errors.Is(err, ErrExhausted) {
++		t.Fatalf("beyond the limit: %v", err)
++	}
++	os.WriteFile(path, formatAlloc(id, 1<<32-10), 0o600)
++	if _, err := (&FileAllocator{Path: path, Size: 100, KeyID: id}).Alloc(); !errors.Is(err, ErrExhausted) {
++		t.Fatalf("beyond 2^32: %v", err)
++	}
++	m := &MemAllocator{Size: 100, next: 1<<32 - 10}
++	if _, err := m.Alloc(); !errors.Is(err, ErrExhausted) {
++		t.Fatalf("memory allocator beyond 2^32: %v", err)
 +	}
 +}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
@@ -1317,11 +1509,11 @@ index 0000000..10553e4
 +}
 diff --git a/internal/hbs/lock_other.go b/internal/hbs/lock_other.go
 new file mode 100644
-index 0000000..da3afad
+index 0000000..eac0d97
 --- /dev/null
 +++ b/internal/hbs/lock_other.go
-@@ -0,0 +1,13 @@
-+//go:build !unix
+@@ -0,0 +1,15 @@
++//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 +
 +package hbs
 +
@@ -1330,17 +1522,19 @@ index 0000000..da3afad
 +	"os"
 +)
 +
++// FileAllocator needs flock, which this prototype uses on Linux, macOS and
++// the BSDs only; elsewhere every allocation fails.
 +func lockFile(f *os.File) error {
 +	return errors.New("hbs: FileAllocator needs file locks, not implemented on this system")
 +}
 +func unlockFile(f *os.File) error { return nil }
 diff --git a/internal/hbs/lock_unix.go b/internal/hbs/lock_unix.go
 new file mode 100644
-index 0000000..f50154a
+index 0000000..affa5c1
 --- /dev/null
 +++ b/internal/hbs/lock_unix.go
 @@ -0,0 +1,11 @@
-+//go:build unix
++//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
 +
 +package hbs
 +
@@ -1420,10 +1614,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..8ae99e1
+index 0000000..37b8372
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,223 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -1432,7 +1626,9 @@ index 0000000..8ae99e1
 +	"bytes"
 +	"context"
 +	"encoding/binary"
++	"errors"
 +	"hash/fnv"
++	"sync"
 +	"sync/atomic"
 +	"time"
 +
@@ -1443,6 +1639,7 @@ index 0000000..8ae99e1
 +var (
 +	errLMSRateLimited = fmtErrorf("LMS cosigning rate limit for this log")
 +	errLMSExhausted   = fmtErrorf("internal error: LMS key exhausted")
++	errLMSAllocator   = fmtErrorf("internal error: LMS leaf allocator failed")
 +)
 +
 +// testingOnlyAfterSign, if not nil, runs after the cosignatures are computed
@@ -1453,6 +1650,11 @@ index 0000000..8ae99e1
 +type lmsStats struct {
 +	signed, reused, rateLimited, allocs atomic.Int64
 +	anchored, anchorSkipped             atomic.Int64
++	// The block that this process holds under the "reserve" policy: leaves
++	// [next, end), for all logs. It lives in process memory only.
++	blockMu    sync.Mutex
++	next, end  uint64
++	allocError atomic.Value // the last allocator error, for operators and tests
 +	// onRelease, if set (tests), observes every LMS cosignature that the
 +	// witness committed and can therefore release.
 +	onRelease func(origin string, leaf uint32, signedNote []byte)
@@ -1467,7 +1669,11 @@ index 0000000..8ae99e1
 +func (w *Witness) allocLMSBlock() (uint32, error) {
 +	start, err := w.c.LMSAllocator.Alloc()
 +	if err != nil {
-+		return 0, errLMSExhausted
++		w.lms.allocError.Store(err.Error())
++		if errors.Is(err, hbs.ErrExhausted) {
++			return 0, errLMSExhausted
++		}
++		return 0, errLMSAllocator
 +	}
 +	w.lms.allocs.Add(1)
 +	return start, nil
@@ -1515,20 +1721,30 @@ index 0000000..8ae99e1
 +		}
 +	case "reserve":
 +		var err error
-+		if q, err = w.reserveLeafLocked(l); err != nil {
++		if q, err = w.reserveLeaf(); err != nil {
 +			return nil, nil, err
 +		}
 +	case "local":
 +		// Baseline: a per-process counter over a fixed sector per log,
-+		// persisted before signing.
++		// persisted before signing. With Replicas set, the sectors of
++		// different replicas are disjoint (static sectors, as in RFC 10033).
 +		st := w.c.LMSLocal
 +		st.mu.Lock()
++		h := fnv.New32a()
++		h.Write([]byte(l.origin))
++		sectors := w.s3.Key().Leaves() / w.c.LMSSector
++		sector := h.Sum32() % sectors
++		if st.Replicas > 0 {
++			per := sectors / st.Replicas
++			sector = (h.Sum32()%per)*st.Replicas + st.Replica
++		}
 +		v, ok := st.Next[l.origin]
 +		if !ok {
-+			h := fnv.New32a()
-+			h.Write([]byte(l.origin))
-+			sectors := w.s3.Key().Leaves() / w.c.LMSSector
-+			v = (h.Sum32() % sectors) * w.c.LMSSector
++			v = sector * w.c.LMSSector
++		}
++		if v >= (sector+1)*w.c.LMSSector {
++			st.mu.Unlock()
++			return nil, nil, errLMSExhausted // the log's sector is used up
 +		}
 +		st.Next[l.origin] = v + 1
 +		err := st.saveLocked()
@@ -1544,20 +1760,29 @@ index 0000000..8ae99e1
 +	return nil, w.s3.Armed(q), nil
 +}
 +
-+// reserveLeafLocked takes the next leaf of the block this process holds for
-+// the log, or of a new block. Each process signs for each log only from blocks
-+// it allocated itself, from an allocator that a restore cannot roll back.
-+func (w *Witness) reserveLeafLocked(l *logState) (uint32, error) {
-+	if l.lmsNext >= l.lmsEnd {
++// reserveLeaf takes the next leaf of the block that this process holds, or of
++// a new block. A process signs only from blocks it allocated itself, from an
++// allocator that a restore cannot roll back; one block serves all logs, so a
++// restart abandons at most one block.
++func (w *Witness) reserveLeaf() (uint32, error) {
++	w.lms.blockMu.Lock()
++	defer w.lms.blockMu.Unlock()
++	if w.lms.next >= w.lms.end {
 +		start, err := w.allocLMSBlock()
 +		if err != nil {
 +			return 0, err
 +		}
-+		l.lmsNext, l.lmsEnd = int64(start), int64(start)+int64(w.c.LMSAllocator.BlockSize())
++		w.lms.next, w.lms.end = uint64(start), uint64(start)+uint64(w.c.LMSAllocator.BlockSize())
 +	}
-+	q := uint32(l.lmsNext)
-+	l.lmsNext++
++	q := uint32(w.lms.next)
++	w.lms.next++
 +	return q, nil
++}
++
++// LMSAllocatorError returns the last error of the leaf allocator, if any.
++func (w *Witness) LMSAllocatorError() string {
++	s, _ := w.lms.allocError.Load().(string)
++	return s
 +}
 +
 +// AnchorStats reports how many checkpoints of anchor-mode logs got a
@@ -1607,7 +1832,7 @@ index 0000000..8ae99e1
 +		l.checkpoint = nil
 +		return nil, nil, nil, fmtErrorf("internal error: stored checkpoint changed, retry")
 +	}
-+	q, err := w.reserveLeafLocked(l)
++	q, err := w.reserveLeaf()
 +	if err != nil {
 +		return nil, nil, nil, err
 +	}
@@ -1618,10 +1843,10 @@ index 0000000..8ae99e1
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..17124a3
+index 0000000..25c717f
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1210 @@
+@@ -0,0 +1,1335 @@
 +package witness
 +
 +import (
@@ -1637,6 +1862,7 @@ index 0000000..17124a3
 +	"errors"
 +	"filippo.io/sunlight/internal/ctlog"
 +	"fmt"
++	"hash/fnv"
 +	"log/slog"
 +	mrand "math/rand/v2"
 +	"net/http"
@@ -1832,6 +2058,7 @@ index 0000000..17124a3
 +	// FileAllocator on this file, instead of sharing the in-memory one.
 +	allocFile string
 +	verify    bool
++	sector    uint32
 +}
 +
 +// useFileAlloc switches to the durable allocator, unless LMS_ALLOC=mem.
@@ -1857,11 +2084,14 @@ index 0000000..17124a3
 +	if s.allocFile == "" {
 +		return int64(s.alloc.Count)
 +	}
++	if _, err := os.Stat(s.allocFile); os.IsNotExist(err) {
++		return 0
++	}
 +	n, err := (&hbs.FileAllocator{Path: s.allocFile}).Next()
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	return int64(n / s.alloc.Size)
++	return int64(n / uint64(s.alloc.Size))
 +}
 +
 +// useKey switches the setup to another signing key.
@@ -1895,11 +2125,24 @@ index 0000000..17124a3
 +		cfg.LMSPolicy = s.policy
 +		cfg.LMSAllocator = s.alloc
 +		if s.allocFile != "" {
-+			cfg.LMSAllocator = &hbs.FileAllocator{Path: s.allocFile, Size: s.alloc.Size, Limit: s.key.Leaves()}
++			// The allocator file is created once, for the key in use.
++			if _, err := os.Stat(s.allocFile); os.IsNotExist(err) {
++				if err := hbs.CreateFileAllocator(s.allocFile, hbs.KeyID(s.key)); err != nil {
++					t.Fatal(err)
++				}
++			}
++			cfg.LMSAllocator = &hbs.FileAllocator{Path: s.allocFile, Size: s.alloc.Size, Limit: s.key.Leaves(),
++				KeyID: hbs.KeyID(s.key)}
 +		}
 +		cfg.LMSVerifyBeforeRelease = s.verify
 +		cfg.LMSLocal = local
 +		cfg.LMSSector = 4096
++		if s.sector != 0 {
++			cfg.LMSSector = s.sector
++		}
++		if cfg.LMSPolicy == "sector" {
++			cfg.LMSPolicy = "local" // with disjoint sectors per replica, see LocalLeafStore
++		}
 +		cfg.LMSIdempotent = s.idempotent
 +		cfg.LMSMinInterval = s.minIntv
 +		cfg.LMSMaxReuseAge = s.maxAge
@@ -2165,6 +2408,18 @@ index 0000000..17124a3
 +		a, sk := x.AnchorStats()
 +		anchored, skipped = anchored+a, skipped+sk
 +	}
++	// The time of the last anchor is kept in the lock backend's record and is
++	// not part of the copy that the witness publishes.
++	var inLock, inPublic int
++	for _, v := range s.lock.m {
++		inLock += bytes.Count(v, []byte("/anchor-time "))
++	}
++	for _, v := range s.backend.m {
++		inPublic += bytes.Count(v, []byte("/anchor-time "))
++	}
++	if inLock != 1 || inPublic != 0 {
++		t.Fatalf("anchor marks: %d stored, %d published", inLock, inPublic)
++	}
 +	// Skipped counts attempts, including those a stale replica had to repeat.
 +	if anchored != 3 || skipped < 247 {
 +		t.Fatalf("anchored %d skipped %d", anchored, skipped)
@@ -2228,6 +2483,7 @@ index 0000000..17124a3
 +	}
 +	s := newLMSSetup(t, policy, logs)
 +	s.useFileAlloc(t)
++	s.sector = 1024
 +	if os.Getenv("LMS_ANCHOR") != "" {
 +		// The fastest-growing log is cosigned in anchor mode.
 +		s.anchor = map[string]bool{logs[0].origin: true}
@@ -2251,7 +2507,28 @@ index 0000000..17124a3
 +		if err != nil {
 +			t.Fatal(err)
 +		}
++		if policy == "sector" {
++			// Static sectors: every replica has its own, fixed in advance.
++			st.Replica, st.Replicas = uint32(i), 2
++		}
 +		return st
++	}
++	if policy == "local" || policy == "sector" {
++		// The three logs must not share a sector, or the baselines would
++		// fail for a reason that is not the one under test.
++		seen := map[uint32]bool{}
++		div := s.key.Leaves() / s.sector
++		if policy == "sector" {
++			div /= 2
++		}
++		for _, l := range logs {
++			h := fnv.New32a()
++			h.Write([]byte(l.origin))
++			if seen[h.Sum32()%div] {
++				t.Fatalf("logs share a sector")
++			}
++			seen[h.Sum32()%div] = true
++		}
 +	}
 +	locals := make([]*LocalLeafStore, nInst)
 +	ws := make([]*Witness, nInst)
@@ -2387,7 +2664,7 @@ index 0000000..17124a3
 +	}
 +	lmsKey(t)
 +	enc := json.NewEncoder(os.Stdout)
-+	for _, policy := range []string{"local", "cas", "reserve"} {
++	for _, policy := range []string{"local", "sector", "cas", "reserve"} {
 +		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
 +			continue // anchor mode needs the reserve policy
 +		}
@@ -2611,6 +2888,9 @@ index 0000000..17124a3
 +	s.useFileAlloc(t)
 +	s.replace = true
 +	s.maxAge = time.Hour
++	// M3, if LMS_REPLAY_MININTV (seconds) is set: a refused request is repeated
++	// by the log's next request, which carries a later checkpoint.
++	s.minIntv = time.Duration(envF("LMS_REPLAY_MININTV", 0) * float64(time.Second))
 +	s.anchor, s.anchorIntv = anchor, 5*time.Minute
 +	start := time.Now()
 +	clock := start
@@ -2649,6 +2929,7 @@ index 0000000..17124a3
 +	nextRestart := 86400 / restartsPerDay
 +	restarts := 0
 +	known := make([]int64, len(logs))
++	limited := make([]int, len(logs))
 +	fails := 0
 +	for _, e := range evs {
 +		for e.at >= nextRestart {
@@ -2662,6 +2943,10 @@ index 0000000..17124a3
 +			l.grow(1)
 +		}
 +		code, _ := addCheckpoint(t, w, l.request(known[e.log]))
++		if code == http.StatusTooManyRequests {
++			limited[e.log]++
++			continue
++		}
 +		if code != http.StatusOK {
 +			fails++
 +			continue
@@ -2677,9 +2962,17 @@ index 0000000..17124a3
 +			usedOther += usedBy[l.origin]
 +		}
 +	}
++	var limitedAll, limitedLogs int
++	for _, n := range limited {
++		limitedAll += n
++		if n > 0 {
++			limitedLogs++
++		}
++	}
 +	hk := s.key.(*hbs.HSSKey)
 +	json.NewEncoder(os.Stdout).Encode(map[string]any{
 +		"logs": len(logs), "busy_logs": len(anchor), "requests": len(evs), "failed": fails,
++		"min_interval_s": s.minIntv.Seconds(), "rate_limited": limitedAll, "rate_limited_logs": limitedLogs,
 +		"days_other": daysOther, "days_busy": daysBusy, "restarts": restarts, "block": block,
 +		"other_leaves_per_day": float64(usedOther) / daysOther, "busy_leaves_per_day": float64(usedBusy) / daysBusy,
 +		"signed": totals[0], "reused_m2": totals[1], "blocks": totals[3], "anchored": totals[4], "anchor_skipped": totals[5],
@@ -2811,7 +3104,12 @@ index 0000000..17124a3
 +		dir = t.TempDir()
 +	}
 +	a := &hbs.FileAllocator{Path: filepath.Join(dir, "lms-alloc"), Size: 64}
++	os.Remove(a.Path)
++	if err := hbs.CreateFileAllocator(a.Path, []byte("costtest")); err != nil {
++		t.Fatal(err)
++	}
 +	defer os.Remove(a.Path)
++	defer os.Remove(a.Path + ".lock")
 +	const n = 500
 +	var lat []float64
 +	last := uint32(0)
@@ -2829,11 +3127,63 @@ index 0000000..17124a3
 +		sum += x
 +	}
 +	sortFloats(lat)
-+	json.NewEncoder(os.Stdout).Encode(map[string]any{"allocations": n, "block": 64, "dir": dir,
++	json.NewEncoder(os.Stdout).Encode(map[string]any{"allocations": n, "block": 64, "volume": map[bool]string{true: "LMS_ALLOC_DIR", false: "test temp dir"}[os.Getenv("LMS_ALLOC_DIR") != ""],
 +		"mean_ms": sum / n, "p50_ms": lat[n/2], "p99_ms": lat[n*99/100], "per_signature_us_if_block_used": 1000 * sum / n / 64})
 +}
++
++// TestLMSReserveBlock checks that under the reservation policy one block
++// serves all logs of a process, that a block size of zero is refused, and that
++// a lost allocator file stops hash-based signing instead of restarting the key.
++func TestLMSReserveBlock(t *testing.T) {
++	a, b := newFakeLog(t, "example.com/a"), newFakeLog(t, "example.com/b")
++	s := newLMSSetup(t, "reserve", []*fakeLog{a, b})
++	s.alloc.Size = 16
++	s.allocFile = filepath.Join(t.TempDir(), "lms-alloc")
++	w := s.start(t, nil, true)
++	leaves := map[uint32]bool{}
++	w.lms.onRelease = func(_ string, leaf uint32, _ []byte) { leaves[leaf] = true }
++	grow := func(l *fakeLog) (int, string) {
++		old := l.n
++		l.grow(1)
++		return addCheckpoint(t, w, l.request(old))
++	}
++	for i := 0; i < 5; i++ {
++		for _, l := range []*fakeLog{a, b} {
++			if code, body := grow(l); code != http.StatusOK {
++				t.Fatalf("%d %q", code, body)
++			}
++		}
++	}
++	if _, _, _, allocs := w.LMSStats(); allocs != 1 || len(leaves) != 10 {
++		t.Fatalf("%d blocks for two logs, %d distinct leaves", allocs, len(leaves))
++	}
++	// The allocator's volume disappears. The block in memory is used up, and
++	// then requests fail; no leaf below the allocator's position returns.
++	os.Remove(s.allocFile)
++	var failed bool
++	for i := 0; i < 10; i++ {
++		code, _ := grow(a)
++		if code != http.StatusOK {
++			failed = true
++			break
++		}
++	}
++	if !failed || !strings.Contains(w.LMSAllocatorError(), "missing") {
++		t.Fatalf("failed=%v, allocator error %q", failed, w.LMSAllocatorError())
++	}
++	if len(leaves) != 16 {
++		t.Fatalf("%d distinct leaves from one block of 16", len(leaves))
++	}
++
++	s.alloc.Size = 0
++	cfg := &Config{Name: "example.com/witness", KeyEd25519: s.ed, KeyMLDSA44: s.ml, Backend: s.backend, Lock: s.lock,
++		Log: slog.New(slog.DiscardHandler), KeyLMS: s.key, LMSPolicy: "reserve", LMSAllocator: s.alloc}
++	if _, err := NewWitness(context.Background(), cfg); err == nil {
++		t.Fatal("a block size of zero was accepted")
++	}
++}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
-index 8abcd01..9584fd6 100644
+index 8abcd01..83bcab7 100644
 --- a/internal/witness/witness.go
 +++ b/internal/witness/witness.go
 @@ -29,6 +29,7 @@ import (
@@ -2844,7 +3194,7 @@ index 8abcd01..9584fd6 100644
  	"filippo.io/sunlight/internal/xaes256gcm"
  	"filippo.io/torchwood"
  	"github.com/prometheus/client_golang/prometheus"
-@@ -48,6 +49,79 @@ type Config struct {
+@@ -48,6 +49,82 @@ type Config struct {
  	Backend ctlog.Backend
  	Lock    ctlog.LockBackend
  	Log     *slog.Logger
@@ -2897,6 +3247,9 @@ index 8abcd01..9584fd6 100644
 +	mu   sync.Mutex
 +	Path string
 +	Next map[string]uint32
++	// Replicas, if not zero, gives every replica its own sectors: this store
++	// belongs to replica number Replica of Replicas.
++	Replica, Replicas uint32
 +}
 +
 +// NewLocalLeafStore opens the leaf counter file at path, if it exists.
@@ -2924,7 +3277,7 @@ index 8abcd01..9584fd6 100644
  }
  
  // backendKeyForCheckpoint computes the LockBackend key for the given log origin.
-@@ -130,6 +204,8 @@ func OriginHash(origin string) string {
+@@ -130,6 +207,8 @@ func OriginHash(origin string) string {
  type Witness struct {
  	c          *Config
  	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
@@ -2933,20 +3286,17 @@ index 8abcd01..9584fd6 100644
  	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
  	ticketAEAD cipher.AEAD
  	m          metrics
-@@ -232,6 +308,12 @@ type logState struct {
+@@ -232,6 +311,9 @@ type logState struct {
  	// [logState.mirrorCheckpointLocked].
  	nextEntry        int64                  // can be -1 if not set yet
  	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
 +
-+	// LMS prototype state, guarded by mu. For "reserve", the block this
-+	// process owns for this log: leaves [lmsNext, lmsEnd).
-+	lmsNext, lmsEnd int64
 +	// When this process last anchored this log (anchor mode).
 +	lmsAnchorLast time.Time
  }
  
  func newLogState(origin string) *logState {
-@@ -396,6 +478,25 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+@@ -396,6 +478,28 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
  	}
  
  	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
@@ -2955,12 +3305,15 @@ index 8abcd01..9584fd6 100644
 +		w.s3.VerifyBeforeRelease = config.LMSVerifyBeforeRelease
 +		switch config.LMSPolicy {
 +		case "cas", "reserve":
-+			if config.LMSAllocator == nil {
-+				return nil, fmt.Errorf("LMS policy %q needs an allocator", config.LMSPolicy)
++			if config.LMSAllocator == nil || config.LMSAllocator.BlockSize() == 0 {
++				return nil, fmt.Errorf("LMS policy %q needs an allocator with a block size", config.LMSPolicy)
 +			}
 +		case "local":
 +			if config.LMSLocal == nil || config.LMSSector == 0 {
 +				return nil, fmt.Errorf("LMS policy local needs LMSLocal and LMSSector")
++			}
++			if n := config.KeyLMS.Leaves() / config.LMSSector; n == 0 || n < config.LMSLocal.Replicas {
++				return nil, fmt.Errorf("LMS policy local: the key has too few leaves for its sectors")
 +			}
 +		default:
 +			return nil, fmt.Errorf("unknown LMS policy %q", config.LMSPolicy)
@@ -2972,7 +3325,7 @@ index 8abcd01..9584fd6 100644
  
  	if config.MirrorName != "" {
  		if config.MirrorName == config.Name {
-@@ -764,6 +865,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+@@ -764,6 +868,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
  		return
  	}
  	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
@@ -2984,7 +3337,7 @@ index 8abcd01..9584fd6 100644
  	if err, ok := err.(*conflictError); ok {
  		rw.Header().Set("Content-Type", "text/x.tlog.size")
  		rw.WriteHeader(http.StatusConflict)
-@@ -895,9 +1001,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -895,9 +1004,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
  	// Include the log's signature that we verified, but not any unverified
  	// signatures, which might be maliciously crafted to collide with our signature.
@@ -3030,7 +3383,7 @@ index 8abcd01..9584fd6 100644
  	if err != nil {
  		// Don't return the error here and below, to avoid leaking the signature
  		// before the backend compare-and-swap succeeds, which is the ultimate
-@@ -923,6 +1064,18 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -923,9 +1067,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  		return nil, fmtErrorf("internal error: failed to store new checkpoint")
  	}
  	l.checkpoint = newLock
@@ -3048,4 +3401,14 @@ index 8abcd01..9584fd6 100644
 +	}
  
  	backendKey := OriginHash(origin) + "/checkpoint"
- 	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
+-	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
++	public := signed
++	if lmsMark != nil {
++		// The anchor mark is the witness's own bookkeeping: it stays in the
++		// lock backend and is left out of the published copy.
++		public = hbs.StripAnchorMark(signed, w.s1.Verifier().Name())
++	}
++	if err := w.c.Backend.Upload(ctx, backendKey, public, optsCheckpoint); err != nil {
+ 		// Uploading the checkpoint to the public bucket failed, but we already
+ 		// persisted it to the LockBackend, so witnessing can continue.
+ 		//

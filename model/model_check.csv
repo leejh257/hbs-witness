@@ -1,4 +1,4 @@
-case,policy,processes,invariants,result,distinct_states,depth,counterexample_steps
+case,policy,processes,invariants,result,distinct_states,depth,counterexample_states
 "reserve: crash, ambiguous commit, two replicas, restore",reserve,2,SafeRelease and SafeSign,holds,3576275,25,
 "reserve, allocator restored with the store (A1 violated)",reserve,2,SafeRelease,violated (SafeRelease),2604,8,8
 "reserve, process memory cloned (A4 violated)",reserve,2,SafeRelease,violated (SafeRelease),37202,10,10

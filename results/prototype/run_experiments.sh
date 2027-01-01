@@ -5,17 +5,20 @@
 #
 #     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency replay anchor]
 #
-# Without arguments every group runs (about an hour on two cores; the height-25
+# Without arguments every group runs (about two hours on two cores; the height-25
 # tree of tall_test.go is separate, see the README). REPLAY must be the
 # absolute path of the file written by analysis/make_replay_logs.py.
 # summarize.py turns the results into the *_summary.csv files.
-set -u
+set -u -o pipefail
 OUT=${OUT:-$PWD/out}; mkdir -p "$OUT"
 groups=${*:-alloc faults latency replay anchor}
 run() { # run <output file> <package> <test> [VAR=value ...]
   local out=$1 pkg=$2 test=$3; shift 3
-  env LMS_EXP=1 "$@" go test "$pkg" -run "^$test\$" -count=1 -v -timeout 240m | grep '^{' >> "$out"
+  if ! env LMS_EXP=1 "$@" go test "$pkg" -run "^$test\$" -count=1 -v -timeout 240m | grep '^{' >> "$out"; then
+    echo "FAILED: $test $*" >&2; failed=1
+  fi
 }
+failed=0
 for g in $groups; do case $g in
 alloc)
   rm -f "$OUT"/allocator_processes.jsonl "$OUT"/allocator_cost.jsonl
@@ -39,9 +42,11 @@ latency)
 replay)
   rm -f "$OUT"/workload_replay.jsonl
   : "${REPLAY:?set REPLAY to the absolute path of replay_logs.json}"
+  run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=64 LMS_REPLAY_MININTV=60
   run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=64
-  run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=16 ;;
+  run "$OUT"/workload_replay.jsonl ./internal/witness/ TestLMSReplay LMS_REPLAY="$REPLAY" LMS_REPLAY_BLOCK=256 LMS_REPLAY_MININTV=60 ;;
 anchor)
   rm -f "$OUT"/anchor_client.jsonl
   run "$OUT"/anchor_client.jsonl ./internal/witness/ TestAnchorClient ;;
 esac; done
+exit $failed

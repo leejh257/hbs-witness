@@ -5,13 +5,13 @@ Transparency-Log Witnesses: A Workload-Driven Design and Its Implementation*.
 
 | Directory | Contents |
 |---|---|
-| `sunlight-patch/` | Patch against the Sunlight witness (commit in `SUNLIGHT_COMMIT`): LMS and two-level HSS in Go (`internal/hbs`), the hash-based cosigner, the leaf-state policies (`cas`, `reserve`, `local`), reuse within a freshness window, the per-log rate limit, anchor mode, and the tests and experiments. |
+| `sunlight-patch/` | Patch against the Sunlight witness (commit in `SUNLIGHT_COMMIT`): LMS and two-level HSS in Go (`internal/hbs`), the hash-based cosigner, the leaf-state policies (`reserve`, `cas`, `local` and `local` with static sectors per replica), reuse within a freshness window, the per-log rate limit, anchor mode, and the tests and experiments. |
 | `emulator/` | Discrete-event emulator of a witness under crash, ambiguous-commit, replica and snapshot-restore faults. The pipeline runs it; its results for the paper are `analysis/out_14d/emulator_observed.csv` and `emulator_block_sweep.csv`. |
 | `collector/` | The script that scraped a public witness's metrics and polled the Rekor log. |
 | `data/witness-14d/` | Raw collector output, 15 to 29 December 2026 (gzip). |
 | `analysis/` | `pipeline.py`, which turns the raw data into every workload table, figure and number of the paper; `out_14d/` holds its output. |
 | `model/` | TLA+ specification of leaf selection (`Witness.tla`), the script that runs TLC on every policy and fault set (`run.py`) and its result table. |
-| `bench/` | Signature size and speed: `liboqs_benchmark.csv` (ML-DSA, SLH-DSA, XMSS and liboqs LMS, from `oqsbench.c`) and `lms_benchmark.csv` (our C implementation of LMS, `lmsbench.c`); `cross_validate.py` and its result `cross_validation.csv`; two vector sets made by the C implementation. |
+| `bench/` | Signature size and speed: `liboqs_benchmark.csv` (ML-DSA, SLH-DSA, XMSS and liboqs LMS, from `oqsbench.c`; raw runs in `oqs_results.jsonl`) and `lms_benchmark.csv` (our C implementation of LMS, `lmsbench.c`; raw runs in `lms_results.jsonl` and `lms_h5_results.jsonl`); `checkpoint_note_size.py` and its table of checkpoint sizes with several cosignatures; `cross_validate.py` and its result `cross_validation.csv`; two vector sets made by the C implementation; `witness_log_qpd.csv`, the declared rates from the witness network's log lists. |
 | `results/prototype/` | Results from the patched witness (allocator, fault injection, latency, anchor check, workload replay, height-25 tree), the script that runs the experiments (`run_experiments.sh`) and the one that writes the `*_summary.csv` files (`summarize.py`). |
 
 ## Patched witness
@@ -25,8 +25,8 @@ The prototype is driven by these tests. The LMS settings are fields of the witne
 package's `Config`; they are not wired into the configuration file of the `sunlight`
 command.
 
-All experiments of the paper, from the root of the patched checkout (about an hour and a
-half on two cores; paths must be absolute, because `go test` runs in the package directory):
+All experiments of the paper, from the root of the patched checkout (about two hours on
+two cores; paths must be absolute, because `go test` runs in the package directory):
 
     python3 /abs/hbs-witness/analysis/make_replay_logs.py \
         /abs/hbs-witness/analysis/out_14d/per_log_rates.csv /abs/replay_logs.json
@@ -41,15 +41,21 @@ What each group runs, and the variables the tests read:
 |---|---|---|
 | `alloc` | `TestFileAllocatorProcesses` (`internal/hbs`): several OS processes draw blocks from one allocator file | `HBS_ALLOC_PROCS` (8) |
 | `alloc` | `TestAllocatorCost`: time of one durable block allocation | `LMS_ALLOC_DIR` selects the volume |
-| `faults` | `TestLMSExperiment`: policies x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode) |
+| `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode) |
 | `latency` | `TestLMSLatency`: response size and latency per configuration, five sessions | `LMS_LAT_REPS`, `LMS_LAT_N` (2,000; 300 with SQLite), `LMS_STORE=sqlite`, `LMS_VERIFY=1` (verify before release), `LMS_TALL=1` (adds the height-20 tree) |
-| `replay` | `TestLMSReplay`: the measured workload | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 16), `LMS_REPLAY_RESTARTS` |
+| `replay` | `TestLMSReplay`: the measured workload, three runs | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 256), `LMS_REPLAY_MININTV` (rate limit in seconds; 60, and one run without), `LMS_REPLAY_RESTARTS` |
 | `anchor` | `TestAnchorClient`: proof size and time of the client check on a million-entry log | |
 
-Every experiment uses the durable allocator (a file under a lock, fsynced) and keeps the
-root records of the two-level key on disk; `LMS_ALLOC=mem` and `LMS_KEYDIR=mem` switch back
+Every experiment uses the durable allocator and keeps the root records of the two-level
+key on disk; `LMS_ALLOC=mem` and `LMS_KEYDIR=mem` switch back
 to memory. The replicas of the fault experiments are two witness instances in one test
 process that share the store, each with its own handle on the allocator file.
+
+The allocator is a file that is created once for a key (`hbs.CreateFileAllocator`), names
+the key and carries a checksum. It is updated under an exclusive lock (flock; Linux, macOS
+and the BSDs) with fsync and an atomic rename. A missing, foreign or damaged file is an
+error and never a fresh start; do not delete the `.lock` file while a witness runs. Under
+`reserve` a process holds one block for all its logs.
 
 The single tree of height 25 is separate (about 40 minutes and more than 4 GB on two cores;
 `LMS_H25_W=8` selects w=8, which we did not run):
@@ -70,6 +76,10 @@ HSS). It is a research prototype and not a C2SP-specified cosignature.
 ## Model checking
 
     python3 model/run.py /path/to/tla2tools.jar     # TLC, from github.com/tlaplus/tlaplus releases
+
+TLC runs with two workers, so for the cases in which an invariant is violated the number of
+states explored before the violation, and sometimes the length of the reported trace, vary
+from run to run. The cases that hold are exhaustive and reproduce exactly.
 
 ## Workload analysis
 

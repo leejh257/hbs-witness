@@ -213,22 +213,30 @@ def analyse(m, r, qpd, out):
         N[f"fresh_{label}_leaves"] = need.sum(); N[f"fresh_{label}_years"] = 2 ** 25 / (need.sum() * 365)
     pd.DataFrame(fr).to_csv(f"{out}/freshness_window.csv", index=False)
 
-    # Reservation: every restart abandons the open block of each log the run signed for.
-    # Worst case per day: growth + B * (runs in which the log grew) / days.
-    runs_active = inc[(inc.error == "") & (inc.progress == "true") & (inc.inc > 0)].copy()
-    runs_active["run"] = np.searchsorted(_naive(restarts), _naive(runs_active.t), side="right")
-    nruns = runs_active[runs_active.origin.isin(oth.origin)].groupby("origin").run.nunique()
-    N["log_runs_per_day"] = float(nruns.sum() / span)
+    # Reservation: a process holds one block for all its logs, so every restart abandons
+    # at most one block. Worst case per day: growth + B * restarts per day.
     rv = []
     for B in (16, 64, 256, 1024):
-        need = oth.grow_per_day.sum() + B * nruns.sum() / span
+        need = oth.grow_per_day.sum() + B * N["restarts_per_day"]
         rv.append(dict(block=B, worst_case_leaves_per_day=need, years_H25=2 ** 25 / (need * 365)))
         N[f"reserve_B{B}_leaves"] = need; N[f"reserve_B{B}_years"] = 2 ** 25 / (need * 365)
     pd.DataFrame(rv).to_csv(f"{out}/reservation_demand.csv", index=False)
 
+    # M3: with a minimum interval D between new cosignatures of a log, a scrape interval of
+    # length s admits at most s/D + 1 of them. Lower bound on the tree-growing requests of
+    # the other logs that a limit D would have refused.
+    step0 = float(np.median(gaps)) if len(gaps) else 600.0
+    og = inc[(inc.error == "") & (inc.progress == "true") & inc.origin.isin(oth.origin)]
+    for label, D in (("60s", 60), ("300s", 300)):
+        over = (og.inc - (step0 / D + 1)).clip(lower=0)
+        N[f"mthree_{label}_refused_per_day"] = float(over.sum() / span)
+        N[f"mthree_{label}_refused_share"] = float(over.sum() / max(og.inc.sum(), 1))
+        N[f"mthree_{label}_logs"] = int(og[over > 0].origin.nunique())
+
     # Anchor mode for busy logs: at most one hash-based cosignature per log and interval D,
     # and none in a scrape interval without tree growth. Bound per scrape interval:
-    # min(tree-growing requests, interval length / D), plus one for a restart in it.
+    # min(tree-growing requests, interval length / D). The time of the last anchor is kept in
+    # the store, so a restart adds no anchor.
     step = float(np.median(gaps)) if len(gaps) else 600.0
     hv = inc[(inc.error == "") & (inc.progress == "true") & inc.origin.isin(per[per.heavy].origin)]
     an = []
@@ -239,7 +247,6 @@ def analyse(m, r, qpd, out):
         else:                                   # D longer than a scrape interval: bound per log and day
             g = hv.groupby("origin").inc.sum() / span
             need = np.minimum(g, 86400 / D).sum()
-        need += N["restarts_per_day"] * hv.origin.nunique()
         both = need + N["fresh_1h_leaves"]
         an.append(dict(interval=label, busy_leaves_per_day=need, years_H25_busy_only=2 ** 25 / (need * 365),
                        with_other_logs_per_day=both, years_H25_all=2 ** 25 / (both * 365),
@@ -247,6 +254,31 @@ def analyse(m, r, qpd, out):
         N[f"anchor_{label}_leaves"] = need; N[f"anchor_{label}_years_all"] = 2 ** 25 / (both * 365)
         N[f"anchor_{label}_years_big"] = 2 ** 30 / (both * 365)
     pd.DataFrame(an).to_csv(f"{out}/anchor_demand.csv", index=False)
+
+    # The whole design: other logs with a one-hour freshness window, busy logs with one
+    # anchor per five minutes each (every busy log growing in every interval), and one block
+    # per restart. An adversarial log is one that takes a new cosignature every D seconds, the M3 limit.
+    n_busy = int(per.heavy.sum())
+    N["busy_logs_listed"] = n_busy
+    N["anchor_5min_max_leaves"] = n_busy * 288
+    ds = []
+    for B in (16, 64, 256):
+        base = N["fresh_1h_leaves"] + n_busy * 288 + B * N["restarts_per_day"]
+        N[f"design_B{B}_leaves"] = base
+        N[f"design_B{B}_years"] = 2 ** 25 / (base * 365); N[f"design_B{B}_years_big"] = 2 ** 30 / (base * 365)
+        for D in (60, 300):
+            for k in (0, 1, 2, 5, 10):
+                tot = base + k * 86400 / D
+                ds.append(dict(block=B, min_interval_s=D, adversarial_logs=k, leaves_per_day=tot,
+                               years_H25=2 ** 25 / (tot * 365), years_H30=2 ** 30 / (tot * 365)))
+                if B == 64 and k:
+                    N[f"design_adv_{D}s_k{k}_years"] = 2 ** 25 / (tot * 365)
+    for mult in (2, 5, 10):
+        N[f"design_x{mult}_years"] = 2 ** 25 / (N["design_B64_leaves"] * mult * 365)
+        N[f"design_x{mult}_years_big"] = 2 ** 30 / (N["design_B64_leaves"] * mult * 365)
+    for D in (60, 300):
+        N[f"design_adv_{D}s_max_logs"] = int((2 ** 25 / 3650 - N["design_B64_leaves"]) // (86400 / D))
+    pd.DataFrame(ds).to_csv(f"{out}/design_demand.csv", index=False)
 
     # Rekor
     dt = r.t.diff().dt.total_seconds() / 60
