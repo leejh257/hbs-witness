@@ -50,7 +50,7 @@ latency)
 range)
   # the three ways of keeping the state of a single tree, side by side in sessions of their own
   rm -f "$OUT"/latency_range_sessions.jsonl
-  M='LMS_LAT_MODES=w4 (replace, reserve);w4 (replace, sector);w4 (replace, range)'
+  M='LMS_LAT_MODES=w4 (replace, reserve);w4 (replace, sector);w4 (replace, range);w4 (replace, sector in place)'
   for s in 1 2 3 4 5; do
     f="$OUT"/latency_range_$s.tmp; rm -f "$f"
     run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 "$M"

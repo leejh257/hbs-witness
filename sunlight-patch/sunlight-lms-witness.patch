@@ -2051,10 +2051,10 @@ index 0000000..9643396
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..ae34589
+index 0000000..228ac52
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1467 @@
+@@ -0,0 +1,1475 @@
 +package witness
 +
 +import (
@@ -3005,6 +3005,7 @@ index 0000000..ae34589
 +		{"Ed25519+LMS H15 w4 (replace, sector)", "sector", true, lms15(w4), 0},
 +		{"Ed25519+LMS H15 w4 (replace, reserve)", "reserve", true, lms15(w4), 0},
 +		{"Ed25519+LMS H15 w4 (replace, range)", "range", true, lms15(w4), 0},
++		{"Ed25519+LMS H15 w4 (replace, sector in place)", "sector-inplace", true, lms15(w4), 0},
 +		{"Ed25519+HSS H10+H15 w4 (replace)", "reserve", true, hss(w4), 0},
 +		{"Ed25519+HSS H10+H15 w8 (replace)", "reserve", true, hss(w8), 0},
 +		{"Ed25519+ML-DSA-44+HSS H10+H15 w8 (add)", "reserve", false, hss(w8), 0},
@@ -3025,14 +3026,18 @@ index 0000000..ae34589
 +			if !keep {
 +				continue
 +			}
-+		} else if m.policy == "range" {
-+			continue // measured in its own sessions, see run_experiments.sh
++		} else if m.policy == "range" || m.policy == "sector-inplace" {
++			continue // measured in their own sessions, see run_experiments.sh
 +		}
 +		for rep := 0; rep < reps; rep++ {
 +			l := newFakeLog(t, "example.com/latlog")
 +			policy := m.policy
 +			if policy == "range" {
 +				policy = "reserve"
++			}
++			inPlace := policy == "sector-inplace"
++			if inPlace {
++				policy = "sector"
 +			}
 +			s := newLMSSetup(t, policy, []*fakeLog{l})
 +			s.alloc.Size = 64
@@ -3079,7 +3084,7 @@ index 0000000..ae34589
 +				s.anchorIntv = m.anchor
 +			}
 +			var local *LocalLeafStore
-+			if m.policy == "sector" {
++			if policy == "sector" {
 +				// The static-sector baseline: a counter file, written and
 +				// synced before every signature.
 +				var err error
@@ -3087,6 +3092,9 @@ index 0000000..ae34589
 +					t.Fatal(err)
 +				}
 +				local.Replica, local.Replicas = 0, 1
++				// One flush of the file in place instead of a flushed
++				// temporary file, a rename and a flush of the directory.
++				local.InPlace = inPlace
 +			}
 +			w := s.start(t, local, m.key != nil)
 +			clock := time.Now()
@@ -3523,7 +3531,7 @@ index 0000000..ae34589
 +	}
 +}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
-index 8abcd01..c25f97b 100644
+index 8abcd01..22684b7 100644
 --- a/internal/witness/witness.go
 +++ b/internal/witness/witness.go
 @@ -29,6 +29,7 @@ import (
@@ -3534,7 +3542,7 @@ index 8abcd01..c25f97b 100644
  	"filippo.io/sunlight/internal/xaes256gcm"
  	"filippo.io/torchwood"
  	"github.com/prometheus/client_golang/prometheus"
-@@ -48,6 +49,84 @@ type Config struct {
+@@ -48,6 +49,103 @@ type Config struct {
  	Backend ctlog.Backend
  	Lock    ctlog.LockBackend
  	Log     *slog.Logger
@@ -3592,6 +3600,13 @@ index 8abcd01..c25f97b 100644
 +	// Replicas, if not zero, gives every replica its own sectors: this store
 +	// belongs to replica number Replica of Replicas.
 +	Replica, Replicas uint32
++	// InPlace overwrites the counter file where it is and flushes it once,
++	// instead of replacing it by a flushed temporary file and flushing the
++	// directory. It is the cheapest durable update and is not atomic: a
++	// write torn by a crash can damage the file. It exists to measure the
++	// cost of a counter written for every signature.
++	InPlace bool
++	f       *os.File
 +}
 +
 +// NewLocalLeafStore opens the leaf counter file at path, if it exists.
@@ -3615,11 +3630,23 @@ index 8abcd01..c25f97b 100644
 +	if err != nil {
 +		return err
 +	}
-+	return hbs.WriteFileSync(st.Path, b)
++	if !st.InPlace {
++		return hbs.WriteFileSync(st.Path, b)
++	}
++	if st.f == nil {
++		if st.f, err = os.OpenFile(st.Path, os.O_RDWR|os.O_CREATE, 0o600); err != nil {
++			return err
++		}
++	}
++	// The encoding never gets shorter: counters only grow.
++	if _, err := st.f.WriteAt(b, 0); err != nil {
++		return err
++	}
++	return st.f.Sync()
  }
  
  // backendKeyForCheckpoint computes the LockBackend key for the given log origin.
-@@ -130,6 +209,8 @@ func OriginHash(origin string) string {
+@@ -130,6 +228,8 @@ func OriginHash(origin string) string {
  type Witness struct {
  	c          *Config
  	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
@@ -3628,7 +3655,7 @@ index 8abcd01..c25f97b 100644
  	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
  	ticketAEAD cipher.AEAD
  	m          metrics
-@@ -232,6 +313,9 @@ type logState struct {
+@@ -232,6 +332,9 @@ type logState struct {
  	// [logState.mirrorCheckpointLocked].
  	nextEntry        int64                  // can be -1 if not set yet
  	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
@@ -3638,7 +3665,7 @@ index 8abcd01..c25f97b 100644
  }
  
  func newLogState(origin string) *logState {
-@@ -396,6 +480,40 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+@@ -396,6 +499,40 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
  	}
  
  	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
@@ -3679,7 +3706,7 @@ index 8abcd01..c25f97b 100644
  
  	if config.MirrorName != "" {
  		if config.MirrorName == config.Name {
-@@ -764,6 +882,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+@@ -764,6 +901,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
  		return
  	}
  	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
@@ -3691,7 +3718,7 @@ index 8abcd01..c25f97b 100644
  	if err, ok := err.(*conflictError); ok {
  		rw.Header().Set("Content-Type", "text/x.tlog.size")
  		rw.WriteHeader(http.StatusConflict)
-@@ -895,9 +1018,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -895,9 +1037,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
  	// Include the log's signature that we verified, but not any unverified
  	// signatures, which might be maliciously crafted to collide with our signature.
@@ -3737,7 +3764,7 @@ index 8abcd01..c25f97b 100644
  	if err != nil {
  		// Don't return the error here and below, to avoid leaking the signature
  		// before the backend compare-and-swap succeeds, which is the ultimate
-@@ -923,9 +1081,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -923,9 +1100,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  		return nil, fmtErrorf("internal error: failed to store new checkpoint")
  	}
  	l.checkpoint = newLock
