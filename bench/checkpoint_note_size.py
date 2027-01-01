@@ -11,7 +11,8 @@ import csv, sys
 
 BODY, NAME = 110, 29
 SIG = {"Ed25519": 64, "LMS n24 w4 h20": 1260 + 24 * 20, "LMS n24 w8 h20": 660 + 24 * 20,
-       "LMS n24 w8 h25": 660 + 24 * 25, "ML-DSA-44": 2420, "SLH-DSA-128s": 7856}
+       "LMS n24 w8 h25": 660 + 24 * 25, "HSS n24 w8 h10+15": 1972,
+       "ML-DSA-44": 2420, "SLH-DSA-128s": 7856}
 
 def b64(n):
     return 4 * ((n + 2) // 3)

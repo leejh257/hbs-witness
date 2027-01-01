@@ -161,10 +161,10 @@ index 0000000..2f7ab3b
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..3aca6c7
+index 0000000..12e822d
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,483 @@
 +package hbs
 +
 +import (
@@ -472,10 +472,17 @@ index 0000000..3aca6c7
 +// CreateFileAllocator creates the allocator file for a new key, at leaf 0. It
 +// fails if the file exists.
 +func CreateFileAllocator(path string, keyID []byte) error {
-+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if len(keyID) == 0 {
++		return errors.New("hbs: allocator file needs a key identifier")
++	}
++	// Written to a temporary file and linked into place, so that the file
++	// either does not exist or is complete, and an existing one is kept.
++	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new*")
 +	if err != nil {
 +		return err
 +	}
++	tmp := f.Name()
++	defer os.Remove(tmp)
 +	if _, err := f.Write(formatAlloc(keyID, 0)); err != nil {
 +		f.Close()
 +		return err
@@ -485,6 +492,9 @@ index 0000000..3aca6c7
 +		return err
 +	}
 +	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := os.Link(tmp, path); err != nil {
 +		return err
 +	}
 +	d, err := os.Open(filepath.Dir(path))
@@ -618,7 +628,7 @@ index 0000000..3aca6c7
 +
 +// StripAnchorMark returns the note without its anchor mark, for the copy of
 +// the checkpoint that the witness publishes.
-+func StripAnchorMark(note []byte, name string) []byte {
++func StripAnchorMark(note []byte, name string, kh uint32) []byte {
 +	split := bytes.LastIndex(note, []byte("\n\n"))
 +	if split < 0 {
 +		return note
@@ -626,18 +636,24 @@ index 0000000..3aca6c7
 +	prefix := []byte("\u2014 " + anchorMarkName(name) + " ")
 +	out := append([]byte(nil), note[:split+2]...)
 +	for _, line := range bytes.SplitAfter(note[split+2:], []byte("\n")) {
-+		if !bytes.HasPrefix(line, prefix) {
-+			out = append(out, line...)
++		if bytes.HasPrefix(line, prefix) {
++			// Only a line with the mark's own form is removed; a signature
++			// by a key that happens to have this name is kept.
++			raw, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(line[len(prefix):])))
++			if err == nil && len(raw) == 12 && binary.BigEndian.Uint32(raw) == kh {
++				continue
++			}
 +		}
++		out = append(out, line...)
 +	}
 +	return out
 +}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..3791475
+index 0000000..def3cc6
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,328 @@
 +package hbs
 +
 +import (
@@ -811,6 +827,11 @@ index 0000000..3791475
 +			if !bytes.Equal(c[:len(pub)], pub) {
 +				return nil, ErrRootMismatch
 +			}
++			// The recorded signature must be the top tree's signature on
++			// this root: a record cut short anywhere, or damaged, fails here.
++			if !Verify(k.top.PublicKey(), pub, c[len(pub):]) {
++				return nil, errors.New("hbs: bottom-root record is truncated or damaged")
++			}
 +			k.topSig[t] = c
 +			return c[len(pub):], nil
 +		} else if !os.IsNotExist(err) {
@@ -963,10 +984,10 @@ index 0000000..3791475
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..edcefc6
+index 0000000..a1ee263
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,312 @@
 +package hbs
 +
 +import (
@@ -1044,11 +1065,15 @@ index 0000000..edcefc6
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	os.WriteFile(k.certFile(21), cert[:10], 0o600)
-+	kt, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
-+	kt.Dir = dir
-+	if _, err := kt.SignAt(700, msg); err == nil {
-+		t.Fatal("signed with a truncated root record")
++	flipped := append([]byte(nil), cert...)
++	flipped[len(flipped)-5] ^= 1
++	for _, bad := range [][]byte{cert[:10], cert[:len(cert)-100], cert[:len(cert)-1], flipped} {
++		os.WriteFile(k.certFile(21), bad, 0o600)
++		kt, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++		kt.Dir = dir
++		if _, err := kt.SignAt(700, msg); err == nil {
++			t.Fatalf("signed with a damaged root record of %d bytes", len(bad))
++		}
 +	}
 +	os.WriteFile(k.certFile(21), cert, 0o600)
 +	// A damaged node file changes the bottom tree's root. The top leaf has
@@ -1213,6 +1238,9 @@ index 0000000..edcefc6
 +	if err := CreateFileAllocator(path, id); err == nil {
 +		t.Fatal("created the file twice")
 +	}
++	if err := CreateFileAllocator(filepath.Join(dir, "noid"), nil); err == nil {
++		t.Fatal("created a file without a key identifier")
++	}
 +	for want := uint32(0); want < 48; want += 16 {
 +		if q, err := a.Alloc(); err != nil || q != want {
 +			t.Fatalf("block %d: %d %v", want, q, err)
@@ -1254,6 +1282,22 @@ index 0000000..edcefc6
 +	m := &MemAllocator{Size: 100, next: 1<<32 - 10}
 +	if _, err := m.Alloc(); !errors.Is(err, ErrExhausted) {
 +		t.Fatalf("memory allocator beyond 2^32: %v", err)
++	}
++}
++
++// TestStripAnchorMark checks that only the witness's own mark is removed from
++// the published copy of a note.
++func TestStripAnchorMark(t *testing.T) {
++	const name = "example.com/witness"
++	other := "\u2014 " + name + "/anchor-time " + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=" + "\n" // a signature by a key of that name
++	note := []byte("origin\n7\nhash\n\n\u2014 origin AAAAAAAA\n" + other)
++	mark := AnchorMark(name, 0x01020304, time.Unix(1700000000, 0))
++	got := StripAnchorMark(append(append([]byte(nil), note...), mark...), name, 0x01020304)
++	if !bytes.Equal(got, note) {
++		t.Fatalf("got %q", got)
++	}
++	if ts, ok := FindAnchorMark(append(note, mark...), name, 0x01020304); !ok || ts.Unix() != 1700000000 {
++		t.Fatal("mark not found")
 +	}
 +}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
@@ -1614,7 +1658,7 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..37b8372
+index 0000000..9643396
 --- /dev/null
 +++ b/internal/witness/lms.go
 @@ -0,0 +1,223 @@
@@ -1742,9 +1786,9 @@ index 0000000..37b8372
 +		if !ok {
 +			v = sector * w.c.LMSSector
 +		}
-+		if v >= (sector+1)*w.c.LMSSector {
++		if v < sector*w.c.LMSSector || uint64(v) >= (uint64(sector)+1)*uint64(w.c.LMSSector) {
 +			st.mu.Unlock()
-+			return nil, nil, errLMSExhausted // the log's sector is used up
++			return nil, nil, errLMSExhausted // outside the log's sector, or the sector is used up
 +		}
 +		st.Next[l.origin] = v + 1
 +		err := st.saveLocked()
@@ -1843,10 +1887,10 @@ index 0000000..37b8372
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..25c717f
+index 0000000..cab9b24
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1335 @@
+@@ -0,0 +1,1353 @@
 +package witness
 +
 +import (
@@ -3181,9 +3225,27 @@ index 0000000..25c717f
 +	if _, err := NewWitness(context.Background(), cfg); err == nil {
 +		t.Fatal("a block size of zero was accepted")
 +	}
++	// An allocator file of another key, and a replica number out of range.
++	other := filepath.Join(t.TempDir(), "other")
++	if err := hbs.CreateFileAllocator(other, []byte("otherkey")); err != nil {
++		t.Fatal(err)
++	}
++	cfg.LMSAllocator = &hbs.FileAllocator{Path: other, Size: 16}
++	w2, err := NewWitness(context.Background(), cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := w2.reserveLeaf(); err == nil {
++		t.Fatal("took a leaf from another key's allocator file")
++	}
++	cfg.LMSPolicy, cfg.LMSSector = "local", 1024
++	cfg.LMSLocal = &LocalLeafStore{Next: map[string]uint32{}, Replica: 5, Replicas: 2}
++	if _, err := NewWitness(context.Background(), cfg); err == nil {
++		t.Fatal("replica 5 of 2 was accepted")
++	}
 +}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
-index 8abcd01..83bcab7 100644
+index 8abcd01..c25f97b 100644
 --- a/internal/witness/witness.go
 +++ b/internal/witness/witness.go
 @@ -29,6 +29,7 @@ import (
@@ -3194,7 +3256,7 @@ index 8abcd01..83bcab7 100644
  	"filippo.io/sunlight/internal/xaes256gcm"
  	"filippo.io/torchwood"
  	"github.com/prometheus/client_golang/prometheus"
-@@ -48,6 +49,82 @@ type Config struct {
+@@ -48,6 +49,84 @@ type Config struct {
  	Backend ctlog.Backend
  	Lock    ctlog.LockBackend
  	Log     *slog.Logger
@@ -3204,13 +3266,15 @@ index 8abcd01..83bcab7 100644
 +	// KeyLMS, if set, adds an LMS cosignature to every cosigned checkpoint.
 +	KeyLMS hbs.Key
 +	// LMSPolicy selects how the next LMS leaf is chosen:
-+	//   "cas":     the leaf after the one in the stored checkpoint, so the leaf
-+	//              index is committed by the same compare-and-swap as the
-+	//              checkpoint (blocks come from LMSAllocator);
-+	//   "reserve": like "cas", but every process takes a fresh block from
-+	//              LMSAllocator for each log the first time it signs for it;
++	//   "reserve": every process signs from a block of leaves that it took
++	//              itself from LMSAllocator and whose position it keeps in
++	//              memory; one block serves all logs of the process;
++	//   "cas":     the leaf after the one in the log's stored checkpoint, so
++	//              the leaf index is committed by the same compare-and-swap as
++	//              the checkpoint (per-log blocks from LMSAllocator);
 +	//   "local":   a per-process counter in LMSLocal, written before signing,
-+	//              over a fixed per-log sector (baseline).
++	//              over a fixed per-log sector (baseline); with
++	//              LMSLocal.Replicas set, sectors are disjoint per replica.
 +	LMSPolicy    string
 +	LMSAllocator hbs.Allocator
 +	LMSLocal     *LocalLeafStore
@@ -3277,7 +3341,7 @@ index 8abcd01..83bcab7 100644
  }
  
  // backendKeyForCheckpoint computes the LockBackend key for the given log origin.
-@@ -130,6 +207,8 @@ func OriginHash(origin string) string {
+@@ -130,6 +209,8 @@ func OriginHash(origin string) string {
  type Witness struct {
  	c          *Config
  	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
@@ -3286,7 +3350,7 @@ index 8abcd01..83bcab7 100644
  	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
  	ticketAEAD cipher.AEAD
  	m          metrics
-@@ -232,6 +311,9 @@ type logState struct {
+@@ -232,6 +313,9 @@ type logState struct {
  	// [logState.mirrorCheckpointLocked].
  	nextEntry        int64                  // can be -1 if not set yet
  	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
@@ -3296,7 +3360,7 @@ index 8abcd01..83bcab7 100644
  }
  
  func newLogState(origin string) *logState {
-@@ -396,6 +478,28 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+@@ -396,6 +480,40 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
  	}
  
  	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
@@ -3308,12 +3372,24 @@ index 8abcd01..83bcab7 100644
 +			if config.LMSAllocator == nil || config.LMSAllocator.BlockSize() == 0 {
 +				return nil, fmt.Errorf("LMS policy %q needs an allocator with a block size", config.LMSPolicy)
 +			}
++			// An allocator file is bound to the key it was created for.
++			if fa, ok := config.LMSAllocator.(*hbs.FileAllocator); ok {
++				id := hbs.KeyID(config.KeyLMS)
++				if fa.KeyID == nil {
++					fa.KeyID = id
++				} else if !bytes.Equal(fa.KeyID, id) {
++					return nil, fmt.Errorf("LMS allocator is configured for another key")
++				}
++			}
 +		case "local":
 +			if config.LMSLocal == nil || config.LMSSector == 0 {
 +				return nil, fmt.Errorf("LMS policy local needs LMSLocal and LMSSector")
 +			}
 +			if n := config.KeyLMS.Leaves() / config.LMSSector; n == 0 || n < config.LMSLocal.Replicas {
 +				return nil, fmt.Errorf("LMS policy local: the key has too few leaves for its sectors")
++			}
++			if r := config.LMSLocal; r.Replicas > 0 && r.Replica >= r.Replicas {
++				return nil, fmt.Errorf("LMS policy local: replica %d of %d", r.Replica, r.Replicas)
 +			}
 +		default:
 +			return nil, fmt.Errorf("unknown LMS policy %q", config.LMSPolicy)
@@ -3325,7 +3401,7 @@ index 8abcd01..83bcab7 100644
  
  	if config.MirrorName != "" {
  		if config.MirrorName == config.Name {
-@@ -764,6 +868,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+@@ -764,6 +882,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
  		return
  	}
  	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
@@ -3337,7 +3413,7 @@ index 8abcd01..83bcab7 100644
  	if err, ok := err.(*conflictError); ok {
  		rw.Header().Set("Content-Type", "text/x.tlog.size")
  		rw.WriteHeader(http.StatusConflict)
-@@ -895,9 +1004,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -895,9 +1018,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
  	// Include the log's signature that we verified, but not any unverified
  	// signatures, which might be maliciously crafted to collide with our signature.
@@ -3383,7 +3459,7 @@ index 8abcd01..83bcab7 100644
  	if err != nil {
  		// Don't return the error here and below, to avoid leaking the signature
  		// before the backend compare-and-swap succeeds, which is the ultimate
-@@ -923,9 +1067,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -923,9 +1081,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  		return nil, fmtErrorf("internal error: failed to store new checkpoint")
  	}
  	l.checkpoint = newLock
@@ -3406,7 +3482,7 @@ index 8abcd01..83bcab7 100644
 +	if lmsMark != nil {
 +		// The anchor mark is the witness's own bookkeeping: it stays in the
 +		// lock backend and is left out of the published copy.
-+		public = hbs.StripAnchorMark(signed, w.s1.Verifier().Name())
++		public = hbs.StripAnchorMark(signed, w.s3.Name(), w.s3.KeyHash())
 +	}
 +	if err := w.c.Backend.Upload(ctx, backendKey, public, optsCheckpoint); err != nil {
  		// Uploading the checkpoint to the public bucket failed, but we already

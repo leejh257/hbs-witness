@@ -278,6 +278,14 @@ def analyse(m, r, qpd, out):
         N[f"design_x{mult}_years_big"] = 2 ** 30 / (N["design_B64_leaves"] * mult * 365)
     for D in (60, 300):
         N[f"design_adv_{D}s_max_logs"] = int((2 ** 25 / 3650 - N["design_B64_leaves"]) // (86400 / D))
+    # How much of the design demand is fixed by the anchor interval, how many busy logs a key
+    # of 2^25 leaves carries for ten years, and how long the busy logs alone would take to
+    # use up a key if every tree-growing request of theirs were signed.
+    N["design_anchor_part"] = round(100 * n_busy * 288 / N["design_B64_leaves"])
+    N["design_breakeven_busy_logs"] = int((2 ** 25 / 3650 - N["fresh_1h_leaves"] - 64 * N["restarts_per_day"]) // 288)
+    N["busy_exhaust_days"] = int(round(2 ** 25 / N["heavy_grow_per_day"]))
+    N["busy_exhaust_years_big"] = 2 ** 30 / (N["heavy_grow_per_day"] * 365)
+    N["design_restart_leaves"] = int(round(64 * N["restarts_per_day"]))
     pd.DataFrame(ds).to_csv(f"{out}/design_demand.csv", index=False)
 
     # Rekor
@@ -374,9 +382,9 @@ def figures(per, daily, days, r, rate, out):
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: "0" if abs(v - lo) < 1e-9 else human(v, _)))
     ax.set_yticks([lo] + [t for t in (0.1, 1, 10, 100, 1e3, 1e4, 1e5, 1e6) if lo < t <= hi])
     ax.yaxis.set_minor_formatter(FuncFormatter(lambda v, _: ""))
-    ax.set_xlabel("Cosignatures per day (all accepted requests)")
-    ax.set_ylabel("Tree-growing cosignatures per day")
-    ax.set_title("Most cosignatures of quiet logs repeat a size", fontsize=9)
+    ax.set_xlabel("Accepted requests per day")
+    ax.set_ylabel("Tree-growing requests per day")
+    ax.set_title("Most requests of the other logs repeat a size", fontsize=9)
     ax.legend(loc="upper left", fontsize=7, handletextpad=0.3, frameon=False)
     ax.margins(0.04)
     figs["fig_rates.png"] = fig
@@ -387,15 +395,15 @@ def figures(per, daily, days, r, rate, out):
         for ax, heavy, c, title in ((axs[0], True, HEAVY_C, "Busy logs: nearly every request grows the tree"),
                                      (axs[1], False, OTHER_C, "Other logs: few requests grow the tree")):
             d = daily[daily.heavy == heavy].groupby("day")[["signed", "grow"]].sum().reindex(days, fill_value=0)
-            ax.plot(d.index, d.signed, color=c, marker="o", ms=3, label="all cosignatures")
-            ax.plot(d.index, d.grow, color=c, marker="s", ms=3, ls="--", label="tree-growing only (M2)")
+            ax.plot(d.index, d.signed, color=c, marker="o", ms=3, label="all accepted requests")
+            ax.plot(d.index, d.grow, color=c, marker="s", ms=3, ls="--", label="tree-growing requests")
             if heavy:
                 ax.set_ylim(0, d.signed.max() * 1.15)
             else:
                 ax.set_yscale("log")
                 ax.yaxis.set_minor_formatter(FuncFormatter(lambda v, _: ""))
             ax.yaxis.set_major_formatter(human)
-            ax.set_title(title, fontsize=9); ax.set_ylabel("Cosignatures per UTC day")
+            ax.set_title(title, fontsize=9); ax.set_ylabel("Requests per UTC day")
             ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, -(-len(days) // 7))))
             ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
             ax.tick_params(axis="x", rotation=45)
