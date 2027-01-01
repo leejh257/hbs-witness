@@ -21,10 +21,10 @@ def fault(name):
                         sum(r["Violations"] > 0 for r in rs), s("Verified"), s("BadSigs"), s("Crashes"), s("Allocs")])
     return rows
 
-def latency():
-    """latency_sessions.jsonl -> latency_sessions_summary.csv (one row per mode, store, check)."""
+def latency(name="latency_sessions"):
+    """<name>.jsonl -> <name>_summary.csv (one row per mode, store, check)."""
     T975 = {2: 12.706, 3: 4.303, 4: 3.182, 5: 2.776, 6: 2.571, 7: 2.447, 8: 2.365, 9: 2.306, 10: 2.262}
-    rows = [json.loads(l) for l in open(here / "latency_sessions.jsonl")]
+    rows = [json.loads(l) for l in open(here / f"{name}.jsonl")]
     g = collections.OrderedDict()
     for r in rows:
         if "mean_latency_ms" in r:
@@ -46,8 +46,10 @@ def latency():
                         ci95_half_ms=round(T975.get(n, 1.96) * sd / n ** 0.5, 3) if n > 1 else "",
                         min_ms=round(min(m), 3), max_ms=round(max(m), 3),
                         p99_ms_median=round(st.median(r["p99_latency_ms"] for r in rs), 2)))
-    with open(here / "latency_sessions_summary.csv", "w", newline="") as f:
+    with open(here / f"{name}_summary.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+    if name != "latency_sessions":
+        return out
     ready = collections.defaultdict(list)
     for r in rows:
         if "tree_ready_s" in r:
@@ -59,7 +61,7 @@ def latency():
     return out
 
 tot = 0
-for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext"]:
+for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext", "fault_experiment_range"]:
     rows = fault(n)
     v = sum(r["Verified"] for r in rows)
     print(n, "runs", len(rows), "verified", v, "bad", sum(r["BadSigs"] for r in rows))
@@ -76,3 +78,8 @@ if (here / "latency_sessions.jsonl").exists():
               f"  {cell[(mode, 'memory', False)]['response_bytes']}  p99 {cell[(mode, 'memory', False)]['p99_ms_median']}")
     ci = lambda st_: max((o["ci95_half_ms"] for o in out if o["store"] == st_ and o["ci95_half_ms"] != ""), default="")
     print("max CI half-width memory", ci("memory"), "sqlite", ci("sqlite"))
+
+if (here / "latency_range_sessions.jsonl").exists():
+    print("\nstate of a single tree, own sessions (mean ms, CI half-width)")
+    for o in latency("latency_range_sessions"):
+        print(f"{o['mode'][:45]:45s} {o['store']:7s} checked={o['verify_before_release']!s:5s} {o['mean_ms']:.3f} +- {o['ci95_half_ms']}")

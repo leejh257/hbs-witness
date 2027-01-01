@@ -10,10 +10,11 @@ CONSTANTS Procs,          \* witness processes (replicas)
           B,              \* leaves per block
           MaxBlocks,      \* blocks the allocator can hand out (bounds the model)
           MaxSig,         \* signatures computed in a behaviour (bounds the model)
-          Policy,         \* "reserve", "cas" (M1 alone) or "local"
+          Policy,         \* "reserve", "cas" (M1 alone), "local" or "sector"
           AllowAmbiguous, \* a commit may take effect and still report an error
           AllowRestore,   \* the store may be restored to a snapshot
           AllocInBackup,  \* violate A1: the allocator is restored with the store
+          CtrInBackup,    \* the local counter files are restored with the store
           AllowClone      \* violate A4: a process's memory may be copied to another
 
 VARIABLES store,    \* [ver, leaf]: version of the stored checkpoint, leaf of its cosignature
@@ -66,11 +67,14 @@ SignCas(p) ==
     /\ Begin(p, store.leaf + 1)
     /\ UNCHANGED <<alloc, lctr, mem>>
 
+(* "sector" is "local" with a fixed, disjoint range of leaves per replica. *)
+Off(p) == IF Policy = "sector" /\ p # (CHOOSE q \in Procs : TRUE) THEN MaxBlocks * B ELSE 0
+
 SignLocal(p) ==
-    /\ Policy = "local"
+    /\ Policy \in {"local", "sector"}
     /\ lctr[p] < MaxBlocks * B
     /\ lctr' = [lctr EXCEPT ![p] = @ + 1]      \* persisted before signing
-    /\ Begin(p, lctr[p] + 1)
+    /\ Begin(p, Off(p) + lctr[p] + 1)
     /\ UNCHANGED <<alloc, mem>>
 
 Sign(p) == /\ req[p].st = "idle"
@@ -112,12 +116,13 @@ Snapshot ==
     /\ snap' = [store |-> store, alloc |-> alloc, lctr |-> lctr]
     /\ UNCHANGED <<store, alloc, lctr, mem, req, nmsg, signed, released>>
 
-(* The store, and the local counter files, go back to the snapshot. Processes *)
+(* The store, and the local counter files if they are part of the backup, go  *)
+(* back to the snapshot. Processes                                            *)
 (* may keep running; a crash is a separate step.                              *)
 Restore ==
     /\ AllowRestore
     /\ store' = snap.store
-    /\ lctr' = snap.lctr
+    /\ lctr' = IF CtrInBackup THEN snap.lctr ELSE lctr
     /\ alloc' = IF AllocInBackup THEN snap.alloc ELSE alloc
     /\ UNCHANGED <<snap, mem, req, nmsg, signed, released>>
 

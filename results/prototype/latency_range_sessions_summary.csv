@@ -1,0 +1,13 @@
+mode,store,verify_before_release,sessions,requests,response_bytes,stored_note_bytes,mean_ms,sd_ms,ci95_half_ms,min_ms,max_ms,p99_ms_median
+"Ed25519+LMS H15 w4 (replace, sector)",memory,False,5,2000,2330,2516,0.839,0.046,0.057,0.802,0.915,1.79
+"Ed25519+LMS H15 w4 (replace, reserve)",memory,False,5,2000,2330,2516,0.353,0.029,0.036,0.318,0.395,1.19
+"Ed25519+LMS H15 w4 (replace, range)",memory,False,5,2000,2330,2516,0.36,0.014,0.018,0.336,0.372,1.2
+"Ed25519+LMS H15 w4 (replace, sector)",memory,True,5,2000,2330,2516,0.946,0.088,0.109,0.815,1.027,2.05
+"Ed25519+LMS H15 w4 (replace, reserve)",memory,True,5,2000,2330,2516,0.384,0.006,0.008,0.378,0.393,1.21
+"Ed25519+LMS H15 w4 (replace, range)",memory,True,5,2000,2330,2516,0.398,0.04,0.049,0.373,0.468,1.2
+"Ed25519+LMS H15 w4 (replace, sector)",sqlite,False,5,300,2330,0,1.151,0.146,0.181,0.998,1.383,2.7
+"Ed25519+LMS H15 w4 (replace, reserve)",sqlite,False,5,300,2330,0,0.639,0.061,0.076,0.542,0.71,2.27
+"Ed25519+LMS H15 w4 (replace, range)",sqlite,False,5,300,2330,0,0.609,0.045,0.056,0.569,0.684,2.17
+"Ed25519+LMS H15 w4 (replace, sector)",sqlite,True,5,300,2330,0,1.259,0.17,0.211,1.095,1.462,2.75
+"Ed25519+LMS H15 w4 (replace, reserve)",sqlite,True,5,300,2330,0,0.726,0.07,0.087,0.652,0.805,2.07
+"Ed25519+LMS H15 w4 (replace, range)",sqlite,True,5,300,2330,0,0.694,0.071,0.088,0.629,0.801,2.07

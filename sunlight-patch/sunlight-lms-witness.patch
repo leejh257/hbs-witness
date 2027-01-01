@@ -1986,10 +1986,10 @@ index 0000000..9643396
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..0aba139
+index 0000000..359aab4
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1382 @@
+@@ -0,0 +1,1460 @@
 +package witness
 +
 +import (
@@ -2200,8 +2200,12 @@ index 0000000..0aba139
 +	// allocFile, if set, makes every witness process open its own
 +	// FileAllocator on this file, instead of sharing the in-memory one.
 +	allocFile string
-+	verify    bool
-+	sector    uint32
++	// rangeBase, ranges, rangeFirst and rangeLimit are set by useRange.
++	rangeBase              string
++	ranges                 uint32
++	rangeFirst, rangeLimit uint32
++	verify                 bool
++	sector                 uint32
 +}
 +
 +// useFileAlloc switches to the durable allocator, unless LMS_ALLOC=mem.
@@ -2227,6 +2231,22 @@ index 0000000..0aba139
 +	if s.allocFile == "" {
 +		return int64(s.alloc.Count)
 +	}
++	if s.rangeBase != "" {
++		// One allocator file per replica, each over its own range.
++		var total int64
++		for i := uint32(0); i < s.ranges; i++ {
++			path := fmt.Sprintf("%s-%d", s.rangeBase, i)
++			if _, err := os.Stat(path); os.IsNotExist(err) {
++				continue
++			}
++			n, err := (&hbs.FileAllocator{Path: path}).Next()
++			if err != nil {
++				t.Fatal(err)
++			}
++			total += int64((n - uint64(i)*uint64(s.key.Leaves()/s.ranges)) / uint64(s.alloc.Size))
++		}
++		return total
++	}
 +	if _, err := os.Stat(s.allocFile); os.IsNotExist(err) {
 +		return 0
 +	}
@@ -2235,6 +2255,19 @@ index 0000000..0aba139
 +		t.Fatal(err)
 +	}
 +	return int64(n / uint64(s.alloc.Size))
++}
++
++// useRange makes the next start use replica i's own allocator file, which
++// hands out blocks from the i-th of n equal ranges of the key: a static
++// partition among replicas with block reservation inside each part.
++func (s *lmsSetup) useRange(i, n uint32) {
++	if s.rangeBase == "" {
++		s.rangeBase = s.allocFile
++	}
++	s.ranges = n
++	part := s.key.Leaves() / n
++	s.allocFile = fmt.Sprintf("%s-%d", s.rangeBase, i)
++	s.rangeFirst, s.rangeLimit = i*part, (i+1)*part
 +}
 +
 +// useKey switches the setup to another signing key.
@@ -2270,11 +2303,15 @@ index 0000000..0aba139
 +		if s.allocFile != "" {
 +			// The allocator file is created once, for the key in use.
 +			if _, err := os.Stat(s.allocFile); os.IsNotExist(err) {
-+				if err := hbs.CreateFileAllocator(s.allocFile, hbs.KeyID(s.key)); err != nil {
++				if err := hbs.CreateFileAllocatorAt(s.allocFile, hbs.KeyID(s.key), s.rangeFirst); err != nil {
 +					t.Fatal(err)
 +				}
 +			}
-+			cfg.LMSAllocator = &hbs.FileAllocator{Path: s.allocFile, Size: s.alloc.Size, Limit: s.key.Leaves(),
++			limit := s.key.Leaves()
++			if s.rangeLimit != 0 {
++				limit = s.rangeLimit // a fixed range of the key, see useRange
++			}
++			cfg.LMSAllocator = &hbs.FileAllocator{Path: s.allocFile, Size: s.alloc.Size, Limit: limit,
 +				KeyID: hbs.KeyID(s.key)}
 +		}
 +		cfg.LMSVerifyBeforeRelease = s.verify
@@ -2618,9 +2655,16 @@ index 0000000..0aba139
 +func runScenario(t *testing.T, policy, fault string, steps int, seed uint64) expResult {
 +	// "local-ext" and "sector-ext" are local and sector with their counter
 +	// files outside the backup: a restore does not bring the files back.
++	// "range" is reserve with one allocator file per replica, each over a
++	// fixed half of the key (a static partition among replicas, with block
++	// reservation inside each part); the files are outside the backup.
 +	name := policy
 +	policy = strings.TrimSuffix(policy, "-ext")
 +	counterInBackup := name == policy
++	ranged := policy == "range"
++	if ranged {
++		policy = "reserve"
++	}
 +	rng := mrand.New(mrand.NewPCG(seed, 7))
 +	// Three logs: growing on almost every request, sometimes, and rarely
 +	// (the patterns seen at a public witness: CT-like, Sigsum-like, idle).
@@ -2687,6 +2731,9 @@ index 0000000..0aba139
 +	ws := make([]*Witness, nInst)
 +	for i := range ws {
 +		locals[i] = openLocal(i)
++		if ranged {
++			s.useRange(uint32(i), 2)
++		}
 +		ws[i] = s.start(t, locals[i], true)
 +		o.hook(ws[i])
 +	}
@@ -2761,6 +2808,9 @@ index 0000000..0aba139
 +					t.Fatal(err)
 +				}
 +				locals[i] = openLocal(i)
++				if ranged {
++					s.useRange(uint32(i), 2)
++				}
 +				ws[i] = s.start(t, locals[i], true)
 +				o.hook(ws[i])
 +			}
@@ -2780,6 +2830,9 @@ index 0000000..0aba139
 +			crashArmed = false
 +			collect(ws[inst])
 +			locals[inst] = openLocal(inst)
++			if ranged {
++				s.useRange(uint32(inst), 2)
++			}
 +			ws[inst] = s.start(t, locals[inst], true) // the process restarts
 +			o.hook(ws[inst])
 +			continue
@@ -2823,6 +2876,10 @@ index 0000000..0aba139
 +	if os.Getenv("LMS_EXT") != "" {
 +		// The baselines with their counter files kept outside the backup.
 +		policies = []string{"local-ext", "sector-ext"}
++	}
++	if os.Getenv("LMS_RANGE") != "" {
++		// Reservation inside a fixed range of the key per replica.
++		policies = []string{"range"}
 +	}
 +	for _, policy := range policies {
 +		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
@@ -2875,6 +2932,7 @@ index 0000000..0aba139
 +		{"Ed25519+LMS H15 w8 (replace)", "cas", true, lms15(w8), 0},
 +		{"Ed25519+LMS H15 w4 (replace, sector)", "sector", true, lms15(w4), 0},
 +		{"Ed25519+LMS H15 w4 (replace, reserve)", "reserve", true, lms15(w4), 0},
++		{"Ed25519+LMS H15 w4 (replace, range)", "range", true, lms15(w4), 0},
 +		{"Ed25519+HSS H10+H15 w4 (replace)", "reserve", true, hss(w4), 0},
 +		{"Ed25519+HSS H10+H15 w8 (replace)", "reserve", true, hss(w8), 0},
 +		{"Ed25519+ML-DSA-44+HSS H10+H15 w8 (add)", "reserve", false, hss(w8), 0},
@@ -2885,10 +2943,26 @@ index 0000000..0aba139
 +		modes = append(modes, mode{"Ed25519+LMS H20 w4 (replace)", "reserve", true,
 +			func() hbs.Key { return tallKey(t, hbs.LMS_SHA256_M24_H20, w4) }, 0})
 +	}
++	only := os.Getenv("LMS_LAT_MODES") // if set, only the modes whose name contains one of these (separated by semicolons)
 +	for _, m := range modes {
++		if only != "" {
++			keep := false
++			for _, sub := range strings.Split(only, ";") {
++				keep = keep || strings.Contains(m.name, sub)
++			}
++			if !keep {
++				continue
++			}
++		} else if m.policy == "range" {
++			continue // measured in its own sessions, see run_experiments.sh
++		}
 +		for rep := 0; rep < reps; rep++ {
 +			l := newFakeLog(t, "example.com/latlog")
-+			s := newLMSSetup(t, m.policy, []*fakeLog{l})
++			policy := m.policy
++			if policy == "range" {
++				policy = "reserve"
++			}
++			s := newLMSSetup(t, policy, []*fakeLog{l})
 +			s.alloc.Size = 64
 +			s.useFileAlloc(t)
 +			s.verify = os.Getenv("LMS_VERIFY") != ""
@@ -2905,6 +2979,10 @@ index 0000000..0aba139
 +						enc.Encode(map[string]any{"mode": m.name, "tree_ready_s": d})
 +					}
 +				}
++			}
++			if m.policy == "range" {
++				// The second of two ranges, as the second replica would use it.
++				s.useRange(1, 2)
 +			}
 +			s.replace = m.replace
 +			if store == "sqlite" {

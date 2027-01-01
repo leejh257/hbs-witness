@@ -10,7 +10,7 @@ Transparency-Log Witnesses: A Workload-Driven Design and Its Implementation*.
 | `collector/` | The script that scraped a public witness's metrics and polled the Rekor log. |
 | `data/witness-14d/` | Raw collector output, 15 to 29 December 2026 (gzip). |
 | `analysis/` | `pipeline.py`, which turns the raw data into every workload table, figure and number of the paper; `out_14d/` holds its output. |
-| `model/` | TLA+ specification of leaf selection (`Witness.tla`), the script that runs TLC on every policy and fault set (`run.py`) and its result table. |
+| `model/` | TLA+ specification of leaf selection (`Witness.tla`), the script that runs TLC on every policy and fault set (`run.py`) and its result table. The policies are `reserve`, `cas`, `local` and `sector` (a fixed range per replica); `CtrInBackup` says whether the counter files of the last two are restored with the store. |
 | `bench/` | Signature size and speed: `liboqs_benchmark.csv` (ML-DSA, SLH-DSA, XMSS and liboqs LMS, from `oqsbench.c`; raw runs in `oqs_results.jsonl`) and `lms_benchmark.csv` (our C implementation of LMS, `lmsbench.c`; raw runs in `lms_results.jsonl` and `lms_h5_results.jsonl`); `checkpoint_note_size.py` and its table of checkpoint sizes with several cosignatures; `cross_validate.py` and its result `cross_validation.csv`; two vector sets made by the C implementation; `witness_log_qpd.csv`, the declared rates from the witness network's log lists. |
 | `results/prototype/` | Results from the patched witness (allocator, fault injection, latency, anchor check, workload replay, height-25 tree), the script that runs the experiments (`run_experiments.sh`) and the one that writes the `*_summary.csv` files (`summarize.py`). |
 
@@ -33,7 +33,7 @@ two cores; paths must be absolute, because `go test` runs in the package directo
     OUT=/abs/out REPLAY=/abs/replay_logs.json bash /abs/hbs-witness/results/prototype/run_experiments.sh
     cp /abs/hbs-witness/results/prototype/summarize.py /abs/out/ && python3 /abs/out/summarize.py
 
-`run_experiments.sh` takes group names to run a part: `alloc faults latency replay anchor`.
+`run_experiments.sh` takes group names to run a part: `alloc faults latency range replay anchor`.
 `replay_logs.json` lists `{"origin", "signed", "grow", "busy"}` with rates per day.
 What each group runs, and the variables the tests read:
 
@@ -41,8 +41,9 @@ What each group runs, and the variables the tests read:
 |---|---|---|
 | `alloc` | `TestFileAllocatorProcesses` (`internal/hbs`): several OS processes draw blocks from one allocator file | `HBS_ALLOC_PROCS` (8) |
 | `alloc` | `TestAllocatorCost`: time of one durable block allocation | `LMS_ALLOC_DIR` selects the volume |
-| `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode), `LMS_BLOCK` (leaves per block, 64), `LMS_EXT=1` (the baselines `local` and `sector` with their counter files left out of the restore; results in `fault_experiment_ext.jsonl`) |
+| `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode), `LMS_BLOCK` (leaves per block, 64), `LMS_EXT=1` (the baselines `local` and `sector` with their counter files left out of the restore; results in `fault_experiment_ext.jsonl`), `LMS_RANGE=1` (`range`: reservation with one allocator file per replica over a fixed half of the key; results in `fault_experiment_range.jsonl`) |
 | `latency` | `TestLMSLatency`: response size and latency per configuration, five sessions | `LMS_LAT_REPS`, `LMS_LAT_N` (2,000; 300 with SQLite), `LMS_STORE=sqlite`, `LMS_VERIFY=1` (verify before release), `LMS_TALL=1` (adds the height-20 tree) |
+| `range` | `TestLMSLatency` for the three ways of keeping the state of a single tree (`reserve`, `sector`, `range`), five sessions of their own; results in `latency_range_sessions.jsonl` | `LMS_LAT_MODES` (parts of mode names, separated by semicolons) |
 | `replay` | `TestLMSReplay`: the measured workload, three runs | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 256), `LMS_REPLAY_MININTV` (rate limit in seconds; 60, and one run without), `LMS_REPLAY_RESTARTS` |
 | `anchor` | `TestAnchorClient`: proof size and time of the client check on a million-entry log | |
 

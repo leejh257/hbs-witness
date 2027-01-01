@@ -1,0 +1,5 @@
+policy,fault,reps,requests,lms_signed,lms_reused_M2,leaves_used,violations,runs_with_violation,cosigs_verified,bad_sigs,crashes,block_allocs
+range,none,5,7500,3272,4228,3272,0,0,3272,0,0,54
+range,crash,5,7500,3161,4198,3161,0,0,3161,0,141,150
+range,ha,5,9904,2811,3562,2811,0,0,2811,0,0,70
+range,restore,5,7515,3280,4220,3280,0,0,3280,0,0,57

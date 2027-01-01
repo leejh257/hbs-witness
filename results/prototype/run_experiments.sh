@@ -3,7 +3,7 @@
 # (JSON lines) to the directory given by OUT (default: ./out). Run it from the
 # root of a Sunlight checkout with the patch applied:
 #
-#     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency replay anchor]
+#     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency range replay anchor]
 #
 # Without arguments every group runs (about one hour on two cores; the height-25
 # tree of tall_test.go is separate, see the README). REPLAY must be the
@@ -11,7 +11,7 @@
 # summarize.py turns the results into the *_summary.csv files.
 set -u -o pipefail
 OUT=${OUT:-$PWD/out}; mkdir -p "$OUT"
-groups=${*:-alloc faults latency replay anchor}
+groups=${*:-alloc faults latency range replay anchor}
 run() { # run <output file> <package> <test> [VAR=value ...]
   local out=$1 pkg=$2 test=$3; shift 3
   if ! env LMS_EXP=1 "$@" go test "$pkg" -run "^$test\$" -count=1 -v -timeout 240m | grep '^{' >> "$out"; then
@@ -30,7 +30,9 @@ faults)
   run "$OUT"/fault_experiment_hss.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss
   run "$OUT"/fault_experiment_anchor.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss LMS_ANCHOR=1
   # the baselines local and sector with their counter files outside the backup
-  run "$OUT"/fault_experiment_ext.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_EXT=1 ;;
+  run "$OUT"/fault_experiment_ext.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_EXT=1
+  # reservation inside a fixed range of the key per replica
+  run "$OUT"/fault_experiment_range.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_RANGE=1 ;;
 latency)
   rm -f "$OUT"/latency_sessions.jsonl
   for s in 1 2 3 4 5; do
@@ -40,6 +42,18 @@ latency)
     run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite
     run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite LMS_VERIFY=1
     sed "s/^{/{\"session\":$s,/" "$f" >> "$OUT"/latency_sessions.jsonl; rm -f "$f"
+  done ;;
+range)
+  # the three ways of keeping the state of a single tree, side by side in sessions of their own
+  rm -f "$OUT"/latency_range_sessions.jsonl
+  M='LMS_LAT_MODES=w4 (replace, reserve);w4 (replace, sector);w4 (replace, range)'
+  for s in 1 2 3 4 5; do
+    f="$OUT"/latency_range_$s.tmp; rm -f "$f"
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 "$M"
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_VERIFY=1 "$M"
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite "$M"
+    run "$f" ./internal/witness/ TestLMSLatency LMS_LAT_REPS=1 LMS_LAT_N=300 LMS_STORE=sqlite LMS_VERIFY=1 "$M"
+    sed "s/^{/{\"session\":$s,/" "$f" >> "$OUT"/latency_range_sessions.jsonl; rm -f "$f"
   done ;;
 replay)
   rm -f "$OUT"/workload_replay.jsonl

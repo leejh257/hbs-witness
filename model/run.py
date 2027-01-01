@@ -6,7 +6,7 @@ import csv, os, re, subprocess, sys, tempfile, shutil
 jar = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
 B = dict(Procs="{p1, p2}", B=2, MaxBlocks=4, MaxSig=5)
-cases = [  # name, policy, procs, ambiguous, restore, alloc in backup, clone, invariants
+cases = [  # name, policy, procs, ambiguous, restore, alloc in backup, clone, invariants[, counters outside the backup]
     ("reserve: crash, ambiguous commit, two replicas, restore", "reserve", 2, 1, 1, 0, 0, ["SafeRelease", "SafeSign"]),
     ("reserve, allocator restored with the store (A1 violated)", "reserve", 2, 1, 1, 1, 0, ["SafeRelease"]),
     ("reserve, process memory cloned (A4 violated)", "reserve", 2, 1, 0, 0, 1, ["SafeRelease"]),
@@ -16,10 +16,14 @@ cases = [  # name, policy, procs, ambiguous, restore, alloc in backup, clone, in
     ("local counter, one process: crash, ambiguous commit", "local", 1, 1, 0, 0, 0, ["SafeRelease", "SafeSign"]),
     ("local counter, two replicas", "local", 2, 1, 0, 0, 0, ["SafeRelease"]),
     ("local counter, one process, restore", "local", 1, 1, 1, 0, 0, ["SafeRelease"]),
+    ("local counter outside the backup, one process, restore", "local", 1, 1, 1, 0, 0, ["SafeRelease", "SafeSign"], 1),
+    ("local counter outside the backup, two replicas", "local", 2, 1, 1, 0, 0, ["SafeRelease"], 1),
+    ("static sectors, two replicas, restore", "sector", 2, 1, 1, 0, 0, ["SafeRelease"]),
+    ("static sectors, counters outside the backup: crash, ambiguous commit, two replicas, restore", "sector", 2, 1, 1, 0, 0, ["SafeRelease", "SafeSign"], 1),
 ]
 tf = lambda x: "TRUE" if x else "FALSE"
 rows = []
-for name, pol, procs, amb, res, aib, clone, invs in cases:
+for name, pol, procs, amb, res, aib, clone, invs, *ext in cases:
     d = tempfile.mkdtemp()
     shutil.copy(os.path.join(here, "Witness.tla"), d)
     cfg = f"""SPECIFICATION Spec
@@ -34,6 +38,7 @@ CONSTANTS
   AllowAmbiguous = {tf(amb)}
   AllowRestore = {tf(res)}
   AllocInBackup = {tf(aib)}
+  CtrInBackup = {tf(not ext)}
   AllowClone = {tf(clone)}
 """ + "".join(f"INVARIANT {i}\n" for i in invs)
     open(os.path.join(d, "Witness.cfg"), "w").write(cfg)
