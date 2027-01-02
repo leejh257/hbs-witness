@@ -161,10 +161,10 @@ index 0000000..2f7ab3b
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..14f652c
+index 0000000..f82d6bb
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,535 @@
 +package hbs
 +
 +import (
@@ -188,10 +188,22 @@ index 0000000..14f652c
 +	"golang.org/x/mod/sumdb/tlog"
 +)
 +
-+// AlgCosignatureLMS is an EXPERIMENTAL, unassigned signed-note signature type
-+// byte used by this prototype for LMS cosignatures (c2sp.org/signed-note
-+// assigns 0x04 to Ed25519 and 0x06 to ML-DSA-44 cosignatures).
++// AlgCosignatureLMS selects single-tree LMS cosignatures inside this package.
++// It is not a signed-note signature type: c2sp.org/signed-note assigns no byte
++// to a hash-based cosignature, so the key ID is computed with the byte 0xff
++// that the format keeps for such types, followed by an identifier (sigType).
 +const AlgCosignatureLMS = 0x7e
++
++// sigType returns the signed-note signature type of an algorithm: 0xff, "for
++// signature types with no assigned identifier byte", and after it the longer
++// identifier that the format recommends.
++func sigType(alg byte) []byte {
++	id := "github.com/leejh257/hbs-witness/cosignature-lms/v0"
++	if alg == AlgCosignatureHSS {
++		id = "github.com/leejh257/hbs-witness/cosignature-hss/v0"
++	}
++	return append([]byte{0xff}, id...)
++}
 +
 +func keyHash(name string, key []byte) uint32 {
 +	s := sha256.New()
@@ -247,7 +259,7 @@ index 0000000..14f652c
 +
 +func NewCosigner(name string, key Key) *Cosigner {
 +	return &Cosigner{name: name, key: key, Now: time.Now,
-+		hash: keyHash(name, append([]byte{key.Alg()}, key.PublicKey()...))}
++		hash: keyHash(name, append(sigType(key.Alg()), key.PublicKey()...))}
 +}
 +
 +func (s *Cosigner) Name() string    { return s.name }
@@ -324,7 +336,7 @@ index 0000000..14f652c
 +
 +// NewVerifierAlg makes a verifier for an LMS or a two-level HSS public key.
 +func NewVerifierAlg(name string, alg byte, pub []byte) *Verifier {
-+	return &Verifier{name: name, alg: alg, pub: pub, hash: keyHash(name, append([]byte{alg}, pub...))}
++	return &Verifier{name: name, alg: alg, pub: pub, hash: keyHash(name, append(sigType(alg), pub...))}
 +}
 +func (v *Verifier) Name() string    { return v.name }
 +func (v *Verifier) KeyHash() uint32 { return v.hash }
@@ -690,7 +702,7 @@ index 0000000..14f652c
 +}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..3d74b11
+index 0000000..043f9ac
 --- /dev/null
 +++ b/internal/hbs/hss.go
 @@ -0,0 +1,347 @@
@@ -719,8 +731,8 @@ index 0000000..3d74b11
 +// Alg of a single-tree LMS key.
 +func (k *PrivateKey) Alg() byte { return AlgCosignatureLMS }
 +
-+// AlgCosignatureHSS is an EXPERIMENTAL, unassigned signature type byte for
-+// cosignatures made with a two-level HSS key.
++// AlgCosignatureHSS selects two-level HSS cosignatures inside this package
++// (see AlgCosignatureLMS and sigType).
 +const AlgCosignatureHSS = 0x7d
 +
 +// HSSKey is a two-level HSS key (RFC 8554, section 6): the leaves of a top LMS
@@ -1822,10 +1834,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..11e880d
+index 0000000..204052a
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,265 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -2022,7 +2034,8 @@ index 0000000..11e880d
 +}
 +
 +// LMSOmitted reports how many responses went out without a hash-based
-+// cosignature under LMSOmitOnRefusal.
++// cosignature under LMSOmitOnRefusal, or without an anchor that was due
++// because the allocator gave no leaf.
 +func (w *Witness) LMSOmitted() int64 { return w.lms.omitted.Load() }
 +
 +// AnchorStats reports how many checkpoints of anchor-mode logs got a
@@ -2073,11 +2086,20 @@ index 0000000..11e880d
 +		return nil, nil, nil, fmtErrorf("internal error: stored checkpoint changed, retry")
 +	}
 +	q, err := w.reserveLeaf()
-+	if err != nil {
-+		return nil, nil, nil, err
++	if err == nil && q >= w.s3.Key().Leaves() {
++		err = errLMSExhausted
 +	}
-+	if q >= w.s3.Key().Leaves() {
-+		return nil, nil, nil, errLMSExhausted
++	if err != nil {
++		// No leaf for this anchor. A log in anchor mode keeps its Ed25519 and
++		// ML-DSA-44 cosignatures in both configurations, so the request is
++		// answered without the anchor, as between two anchors, and the next
++		// request tries again. LMSAllocatorError reports the failure.
++		w.lms.omitted.Add(1)
++		var mark []byte
++		if !last.IsZero() {
++			mark = hbs.AnchorMark(name, kh, last)
++		}
++		return nil, nil, mark, nil
 +	}
 +	return nil, w.s3.Armed(q), nil, nil
 +}
@@ -2539,10 +2561,10 @@ index 0000000..7e54c59
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..9b3ab24
+index 0000000..7eb5729
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1613 @@
+@@ -0,0 +1,1682 @@
 +package witness
 +
 +import (
@@ -4154,6 +4176,75 @@ index 0000000..9b3ab24
 +		LMSReplaceMLDSA: true, LMSOmitOnRefusal: true}
 +	if _, err := NewWitness(context.Background(), cfg); err == nil {
 +		t.Fatal("LMSOmitOnRefusal accepted in the replace configuration")
++	}
++}
++
++// TestLMSAnchorAllocatorFailure checks that a log in anchor mode keeps its
++// Ed25519 and ML-DSA-44 cosignatures when the allocator fails: once the block
++// in memory is used up, the anchors stop and every request is still answered,
++// in the add and in the replace configuration.
++func TestLMSAnchorAllocatorFailure(t *testing.T) {
++	for _, replace := range []bool{false, true} {
++		l := newFakeLog(t, "example.com/anchorfail")
++		s := newLMSSetup(t, "reserve", []*fakeLog{l})
++		s.useFileAlloc(t)
++		if s.allocFile == "" {
++			t.Skip("needs the file allocator")
++		}
++		s.replace = replace
++		s.alloc.Size = 2
++		s.anchor, s.anchorIntv = map[string]bool{l.origin: true}, time.Minute
++		w := s.start(t, nil, true)
++		clock := time.Now()
++		w.s3.Now = func() time.Time { return clock }
++		hb, ml, ed := w.s3.Verifier(), w.s2.Verifier(), w.s1.Verifier()
++		has := func(full []byte, v note.Verifier) bool {
++			_, err := note.Open(full, note.VerifierList(v))
++			return err == nil
++		}
++		var size int64
++		step := func() bool {
++			t.Helper()
++			l.grow(1)
++			cp := l.checkpoint()
++			req := l.request(size)
++			if size == 0 {
++				req = request(0, nil, cp)
++			}
++			code, body := addCheckpoint(t, w, req)
++			if code != http.StatusOK {
++				t.Fatalf("replace=%v: got %d %q, want 200", replace, code, body)
++			}
++			size++
++			full := append(append([]byte{}, cp...), body...)
++			if !has(full, ed) || !has(full, ml) {
++				t.Fatalf("replace=%v: response lacks the Ed25519 or the ML-DSA-44 cosignature", replace)
++			}
++			return has(full, hb)
++		}
++		if !step() {
++			t.Fatal("no first anchor")
++		}
++		if err := os.Remove(s.allocFile); err != nil {
++			t.Fatal(err)
++		}
++		clock = clock.Add(2 * time.Minute)
++		if !step() {
++			t.Fatal("the block in memory was not used up")
++		}
++		for i := 0; i < 3; i++ { // three anchors fall due without a leaf
++			clock = clock.Add(2 * time.Minute)
++			if step() {
++				t.Fatal("anchor without an allocator")
++			}
++			clock = clock.Add(time.Second)
++			if step() {
++				t.Fatal("anchor inside the interval")
++			}
++		}
++		if w.LMSOmitted() != 6 || w.LMSAllocatorError() == "" {
++			t.Fatalf("omitted %d, allocator error %q", w.LMSOmitted(), w.LMSAllocatorError())
++		}
 +	}
 +}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go

@@ -1,7 +1,7 @@
 # hbs-witness
 
-Code, data and results for the paper *Stateful Hash-Based Cosignatures for
-Transparency-Log Witnesses: A Workload-Driven Design and Its Implementation*.
+Code, data and results for the paper *Applying Stateful Hash-Based Signature
+Standards to Transparency-Log Witnesses: Workload, Design and Gaps in the Specifications*.
 
 | Directory | Contents |
 |---|---|
@@ -56,7 +56,13 @@ process experiment (`proc`) runs them as separate processes instead.
 
 `Config.LMSOmitOnRefusal` (add configuration, `reserve` policy) answers a request that the
 rate limit would refuse, or for which the allocator gives no leaf, without the hash-based
-cosignature instead of failing it; `TestLMSOmitOnRefusal` checks it.
+cosignature instead of failing it; `TestLMSOmitOnRefusal` checks it. A log in anchor mode is
+answered without its anchor when the allocator gives no leaf, in either configuration
+(`TestLMSAnchorAllocatorFailure`).
+
+The hash-based cosignature has no assigned signed-note signature type. Key IDs are computed
+with the byte `0xff` that the format keeps for such types, followed by an identifier
+(`sigType` in `internal/hbs/cosigner.go`).
 
 The allocator is a file that is created once for a key (`hbs.CreateFileAllocator`, or `hbs.CreateFileAllocatorAt` for a range of the key that belongs to one host; `TestFileAllocatorRanges` checks two such ranges on one machine; `TestRootRecordRace` forces the interleaving of two processes that record the same new bottom tree), names
 the key and carries a checksum. It is updated under an exclusive lock (flock; Linux, macOS
@@ -117,5 +123,5 @@ The collector reads public endpoints only, every ten minutes (metrics) and every
 
 ## Citation
 
-Jaeheung Lee. Stateful Hash-Based Cosignatures for Transparency-Log Witnesses: A
-Workload-Driven Design and Its Implementation. Manuscript in preparation, 2026.
+Jaeheung Lee. Applying Stateful Hash-Based Signature Standards to Transparency-Log
+Witnesses: Workload, Design and Gaps in the Specifications. Manuscript in preparation, 2027.
