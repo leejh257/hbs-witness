@@ -9,7 +9,7 @@ Standards to Transparency-Log Witnesses: Workload, Design and Gaps in the Specif
 | `emulator/` | Discrete-event emulator of a witness under crash, ambiguous-commit, replica and snapshot-restore faults. The pipeline runs it; its results for the paper are `analysis/out_14d/emulator_observed.csv` and `emulator_block_sweep.csv`. |
 | `collector/` | The script that scraped a public witness's metrics and polled the Rekor log. |
 | `data/witness-14d/` | Raw collector output, 15 to 29 December 2026 (gzip). |
-| `analysis/` | `pipeline.py`, which turns the raw data into every workload table, figure and number of the paper; `out_14d/` holds its output. |
+| `analysis/` | `pipeline.py`, which turns the raw data into the workload tables, figures and `numbers.tex`; `derived_numbers.py`, which computes the further shares and key-life figures quoted in the text from those tables (`python3 derived_numbers.py out_14d`); `out_14d/` holds their output. |
 | `model/` | TLA+ specification of leaf selection (`Witness.tla`), the script that runs TLC on every policy and fault set (`run.py`) and its result table. The policies are `reserve`, `cas`, `local` and `sector` (a fixed range per replica); `CtrInBackup` says whether the counter files of the last two are restored with the store. |
 | `bench/` | Signature size and speed: `liboqs_benchmark.csv` (ML-DSA, SLH-DSA, XMSS and liboqs LMS, from `oqsbench.c`; raw runs in `oqs_results.jsonl`) and `lms_benchmark.csv` (our C implementation of LMS, `lmsbench.c`; raw runs in `lms_results.jsonl` and `lms_h5_results.jsonl`); `checkpoint_note_size.py` and its table of checkpoint sizes with several cosignatures; `cross_validate.py` and its result `cross_validation.csv`; two vector sets made by the C implementation; `witness_log_qpd.csv`, the declared rates from the witness network's log lists. |
 | `results/prototype/` | Results from the patched witness (allocator, fault injection, latency, anchor check, workload replay, height-25 tree), the script that runs the experiments (`run_experiments.sh`) and the one that writes the `*_summary.csv` files (`summarize.py`). |
@@ -83,8 +83,15 @@ Cross-validation against pyhsslms (`pip install pyhsslms`) and the C implementat
     cc -O2 -o /abs/lmsbench bench/lmsbench.c -lcrypto
     python3 bench/cross_validate.py /abs/sunlight /abs/lmsbench > cross_validation.csv
 
-The hash-based cosignature uses private-use signature type bytes (0x7e for LMS, 0x7d for
-HSS). It is a research prototype and not a C2SP-specified cosignature.
+The hash-based cosignature is a research prototype and not a C2SP-specified cosignature;
+its signed-note signature type is `0xff` followed by an identifier (see above).
+
+`results/prototype/go_test_final.log` holds the output of `go test ./internal/hbs/
+./internal/witness/` on the final patch. The experiment result files were produced
+before the last revision of the patch, which changed the signature type identifier, the
+answers when the allocator fails, and added two checks (the top-tree signature is
+verified before it is recorded; the allocator refuses if its lock file was replaced).
+None of these is on a path that the reported runs exercise.
 
 ## Model checking
 

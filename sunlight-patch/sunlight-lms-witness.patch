@@ -161,10 +161,10 @@ index 0000000..2f7ab3b
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..f82d6bb
+index 0000000..91e1506
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,546 @@
 +package hbs
 +
 +import (
@@ -555,6 +555,17 @@ index 0000000..f82d6bb
 +		return 0, err
 +	}
 +	defer unlockFile(lock)
++	// The lock excludes other processes only if all of them lock the same
++	// file. If the lock file was removed or replaced while this process
++	// waited, another process may hold a lock on its successor: refuse.
++	held, err := lock.Stat()
++	if err != nil {
++		return 0, err
++	}
++	named, err := os.Stat(a.Path + ".lock")
++	if err != nil || !os.SameFile(held, named) {
++		return 0, errors.New("hbs: allocator lock file was replaced; no block allocated")
++	}
 +	next, id, err := a.read()
 +	if err != nil {
 +		return 0, err
@@ -702,10 +713,10 @@ index 0000000..f82d6bb
 +}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..043f9ac
+index 0000000..d2ec358
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,355 @@
 +package hbs
 +
 +import (
@@ -721,7 +732,8 @@ index 0000000..043f9ac
 +
 +// Key is a stateful hash-based signing key whose leaf is chosen by the caller.
 +type Key interface {
-+	// Alg is the signed-note signature type byte of cosignatures made with the key.
++	// Alg selects the cosignature algorithm (LMS or HSS); the signed-note
++	// signature type is 0xff followed by an identifier, see sigType.
 +	Alg() byte
 +	Leaves() uint32
 +	PublicKey() []byte
@@ -898,6 +910,13 @@ index 0000000..043f9ac
 +	s0, err := k.top.SignAt(t, pub)
 +	if err != nil {
 +		return nil, err
++	}
++	// Every signature of bottom tree t carries this one signature of top
++	// leaf t. A faulty one must not be recorded, and must not leave the
++	// process: a second, correct signature with the same leaf would then
++	// follow it. It is checked before anything is written.
++	if !Verify(k.top.PublicKey(), pub, s0) {
++		return nil, errors.New("hbs: top-tree signature does not verify; nothing was recorded")
 +	}
 +	c := append(append([]byte(nil), pub...), s0...)
 +	if k.Dir != "" {
