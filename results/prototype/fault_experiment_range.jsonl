@@ -13,11 +13,11 @@
 {"Policy":"range","Fault":"ambiguous","Requests":1514,"OK":1470,"Conflicts":14,"Crashes":30,"Signed":613,"Reused":857,"Allocs":10,"LeavesUsed":613,"Violations":0,"Verified":613,"BadSigs":0,"Rep":2}
 {"Policy":"range","Fault":"ambiguous","Requests":1512,"OK":1472,"Conflicts":12,"Crashes":28,"Signed":652,"Reused":820,"Allocs":11,"LeavesUsed":652,"Violations":0,"Verified":652,"BadSigs":0,"Rep":3}
 {"Policy":"range","Fault":"ambiguous","Requests":1514,"OK":1469,"Conflicts":14,"Crashes":31,"Signed":627,"Reused":842,"Allocs":11,"LeavesUsed":627,"Violations":0,"Verified":627,"BadSigs":0,"Rep":4}
-{"Policy":"range","Fault":"ha","Requests":1979,"OK":1275,"Conflicts":173,"Crashes":0,"Signed":553,"Reused":722,"Allocs":14,"LeavesUsed":553,"Violations":0,"Verified":553,"BadSigs":0,"Rep":0}
-{"Policy":"range","Fault":"ha","Requests":1979,"OK":1266,"Conflicts":180,"Crashes":0,"Signed":564,"Reused":702,"Allocs":14,"LeavesUsed":564,"Violations":0,"Verified":564,"BadSigs":0,"Rep":1}
-{"Policy":"range","Fault":"ha","Requests":1959,"OK":1270,"Conflicts":172,"Crashes":0,"Signed":543,"Reused":727,"Allocs":14,"LeavesUsed":543,"Violations":0,"Verified":543,"BadSigs":0,"Rep":2}
-{"Policy":"range","Fault":"ha","Requests":1975,"OK":1273,"Conflicts":176,"Crashes":0,"Signed":588,"Reused":685,"Allocs":14,"LeavesUsed":588,"Violations":0,"Verified":588,"BadSigs":0,"Rep":3}
-{"Policy":"range","Fault":"ha","Requests":2009,"OK":1286,"Conflicts":173,"Crashes":0,"Signed":566,"Reused":720,"Allocs":14,"LeavesUsed":566,"Violations":0,"Verified":566,"BadSigs":0,"Rep":4}
+{"Policy":"range","Fault":"ha","Requests":1977,"OK":1271,"Conflicts":171,"Crashes":0,"Signed":549,"Reused":722,"Allocs":14,"LeavesUsed":549,"Violations":0,"Verified":549,"BadSigs":0,"Rep":0}
+{"Policy":"range","Fault":"ha","Requests":1979,"OK":1268,"Conflicts":180,"Crashes":0,"Signed":563,"Reused":705,"Allocs":14,"LeavesUsed":563,"Violations":0,"Verified":563,"BadSigs":0,"Rep":1}
+{"Policy":"range","Fault":"ha","Requests":1965,"OK":1270,"Conflicts":178,"Crashes":0,"Signed":543,"Reused":727,"Allocs":14,"LeavesUsed":543,"Violations":0,"Verified":543,"BadSigs":0,"Rep":2}
+{"Policy":"range","Fault":"ha","Requests":1980,"OK":1283,"Conflicts":181,"Crashes":0,"Signed":589,"Reused":694,"Allocs":14,"LeavesUsed":589,"Violations":0,"Verified":589,"BadSigs":0,"Rep":3}
+{"Policy":"range","Fault":"ha","Requests":2014,"OK":1276,"Conflicts":178,"Crashes":0,"Signed":559,"Reused":717,"Allocs":14,"LeavesUsed":559,"Violations":0,"Verified":559,"BadSigs":0,"Rep":4}
 {"Policy":"range","Fault":"restore","Requests":1503,"OK":1500,"Conflicts":3,"Crashes":0,"Signed":653,"Reused":847,"Allocs":11,"LeavesUsed":653,"Violations":0,"Verified":653,"BadSigs":0,"Rep":0}
 {"Policy":"range","Fault":"restore","Requests":1503,"OK":1500,"Conflicts":3,"Crashes":0,"Signed":673,"Reused":827,"Allocs":11,"LeavesUsed":673,"Violations":0,"Verified":673,"BadSigs":0,"Rep":1}
 {"Policy":"range","Fault":"restore","Requests":1503,"OK":1500,"Conflicts":3,"Crashes":0,"Signed":650,"Reused":850,"Allocs":12,"LeavesUsed":650,"Violations":0,"Verified":650,"BadSigs":0,"Rep":2}

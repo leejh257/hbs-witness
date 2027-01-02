@@ -33,6 +33,10 @@ faults)
   run "$OUT"/fault_experiment_ext.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_EXT=1
   # reservation inside a fixed range of the key per replica
   run "$OUT"/fault_experiment_range.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_RANGE=1
+  # a block is a whole bottom tree (top tree of height 15, bottom trees of height 10): no
+  # two processes share a bottom tree, the allocation pattern of RFC 8554, Section 9.2
+  run "$OUT"/fault_experiment_tree.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss15 LMS_BLOCK=1024
+  run "$OUT"/fault_experiment_tree.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_KEY=hss15 LMS_BLOCK=1024 LMS_FAULTS=ha-restore
   # two replicas and a restore in the same run, for every configuration
   run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore
   run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore LMS_EXT=1

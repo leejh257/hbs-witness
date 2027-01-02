@@ -83,7 +83,7 @@ if (here / "proc_kill.jsonl").exists():
           "bad", sum(r["BadSigs"] for r in rows))
 
 tot = 0
-for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext", "fault_experiment_range", "fault_experiment_harestore"]:
+for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext", "fault_experiment_range", "fault_experiment_harestore", "fault_experiment_tree"]:
     rows = fault(n)
     v = sum(r["Verified"] for r in rows)
     print(n, "runs", len(rows), "verified", v, "bad", sum(r["BadSigs"] for r in rows))

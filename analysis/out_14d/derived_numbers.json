@@ -24,6 +24,7 @@
  "design_years": 16.223504623305036,
  "anchor_share_of_design_demand": 0.712041872044976,
  "m2_saving_other_logs_1h": 0.9550299623150135,
+ "m2_saving_other_logs_1h_without_top5": 0.48586614536653805,
  "years_anchor_only_no_reuse": 2.3715166675148938,
  "years_anchor_only_no_reuse_without_top5": 14.198528970812399,
  "days_neither_mechanism": 59.445899996346995,
@@ -60,9 +61,9 @@
   "rfc8554_h15_h10_ten_restarts": 5.803560616079058,
   "blocks_two_replicas": 16.016563273332917
  },
- "replay_rate_limited": 1405,
+ "replay_rate_limited": 1402,
  "replay_rate_limited_logs": 21,
- "replay_rate_limited_share_of_growth": 0.0931932431449852,
+ "replay_rate_limited_share_of_growth": 0.09299425401371478,
  "bytes_replace_vs_today": -0.005556007733386048,
  "bytes_add_vs_today": 0.053478204739457524
 }

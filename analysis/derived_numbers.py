@@ -81,6 +81,10 @@ res["design_leaves_per_day"] = design
 res["design_years"] = years(design)
 res["anchor_share_of_design_demand"] = anchors / design
 res["m2_saving_other_logs_1h"] = 1 - d_o / so
+# the same saving without the five logs that send most repeats: per log, the leaf
+# demand under a window of one hour is at most its growth plus 24 leaves a day
+rest_leaves = sum(r["grow_per_day"] + min(r["signed_per_day"] - r["grow_per_day"], 24.0) for r in rest)
+res["m2_saving_other_logs_1h_without_top5"] = 1 - rest_leaves / sum(r["signed_per_day"] for r in rest)
 res["years_anchor_only_no_reuse"] = years(so + anchors + waste)
 res["years_anchor_only_no_reuse_without_top5"] = years(
     so - sum(r["signed_per_day"] for r in top5) + anchors + waste)

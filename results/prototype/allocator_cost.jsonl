@@ -1,1 +1,1 @@
-{"allocations":500,"block":64,"mean_ms":0.42415799999999976,"p50_ms":0.397,"p99_ms":0.8,"per_signature_us_if_block_used":6.627468749999996,"volume":"test temp dir"}
+{"allocations":500,"block":64,"mean_ms":0.4111780000000002,"p50_ms":0.387,"p99_ms":0.876,"per_signature_us_if_block_used":6.4246562500000035,"volume":"test temp dir"}

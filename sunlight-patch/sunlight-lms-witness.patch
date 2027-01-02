@@ -165,10 +165,10 @@ index 0000000..42eada6
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..60b8de4
+index 0000000..d57fa64
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,594 @@
 +package hbs
 +
 +import (
@@ -457,7 +457,7 @@ index 0000000..60b8de4
 +	Limit uint32
 +	// KeyID, if set, must match the identifier recorded in the file.
 +	KeyID []byte
-+	// LockTimeout bounds the wait for the file lock (default 5 s).
++	// LockTimeout bounds the wait for the file lock (default 1 s).
 +	LockTimeout time.Duration
 +}
 +
@@ -548,6 +548,11 @@ index 0000000..60b8de4
 +	if !fi.Mode().IsRegular() {
 +		return fmt.Errorf("hbs: allocator file %s is not a regular file (a symbolic link?); give the path of the file itself", filepath.Base(path))
 +	}
++	// A second name for the file (a hard link) would be left behind by the
++	// rename in the same way as the target of a symbolic link.
++	if n := linkCount(fi); n > 1 {
++		return fmt.Errorf("hbs: allocator file %s has %d names (hard links); it must have one", filepath.Base(path), n)
++	}
 +	return nil
 +}
 +
@@ -585,10 +590,11 @@ index 0000000..60b8de4
 +	}
 +	defer lock.Close()
 +	// A process that hangs while it holds the lock must not stall every
-+	// request of the others: give up after LockTimeout (default 5 s).
++	// request of the others: give up after LockTimeout (default 1 s; an
++	// allocation takes under a millisecond).
 +	wait := a.LockTimeout
 +	if wait == 0 {
-+		wait = 5 * time.Second
++		wait = time.Second
 +	}
 +	for deadline := time.Now().Add(wait); ; {
 +		err := tryLockFile(lock)
@@ -598,7 +604,7 @@ index 0000000..60b8de4
 +		if !errors.Is(err, errLockBusy) || time.Now().After(deadline) {
 +			return 0, fmt.Errorf("hbs: allocator lock not obtained: %w", err)
 +		}
-+		time.Sleep(2 * time.Millisecond)
++		time.Sleep(200 * time.Microsecond)
 +	}
 +	defer unlockFile(lock)
 +	// The lock excludes other processes only if all of them lock the same
@@ -1140,10 +1146,10 @@ index 0000000..e22b4d6
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..d50a793
+index 0000000..2d39554
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,536 @@
 +package hbs
 +
 +import (
@@ -1610,6 +1616,20 @@ index 0000000..d50a793
 +	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 +		t.Fatal("the link was replaced")
 +	}
++	// A hard link is a second name as well.
++	hard := filepath.Join(dir, "alloc-hard")
++	if err := os.Link(real, hard); err != nil {
++		t.Skip("no hard links here")
++	}
++	for _, p := range []string{real, hard} {
++		if q, err := (&FileAllocator{Path: p, Size: 4, KeyID: id}).Alloc(); err == nil {
++			t.Fatalf("allocated block %d from a file with two names", q)
++		}
++	}
++	os.Remove(hard)
++	if q, err := direct.Alloc(); err != nil || q != 4 {
++		t.Fatalf("after the second name was removed: block %d, err %v", q, err)
++	}
 +}
 +
 +// A process that holds the allocator lock and hangs must not stall the others
@@ -1919,10 +1939,10 @@ index 0000000..10553e4
 +}
 diff --git a/internal/hbs/lock_other.go b/internal/hbs/lock_other.go
 new file mode 100644
-index 0000000..754df0b
+index 0000000..d8331e7
 --- /dev/null
 +++ b/internal/hbs/lock_other.go
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 +
 +package hbs
@@ -1940,12 +1960,14 @@ index 0000000..754df0b
 +	return errors.New("hbs: FileAllocator needs file locks, not implemented on this system")
 +}
 +func unlockFile(f *os.File) error { return nil }
++
++func linkCount(fi os.FileInfo) uint64 { return 1 }
 diff --git a/internal/hbs/lock_unix.go b/internal/hbs/lock_unix.go
 new file mode 100644
-index 0000000..72c016b
+index 0000000..9196f92
 --- /dev/null
 +++ b/internal/hbs/lock_unix.go
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,30 @@
 +//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
 +
 +package hbs
@@ -1968,6 +1990,14 @@ index 0000000..72c016b
 +	return err
 +}
 +func unlockFile(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
++
++// linkCount returns the number of names (hard links) of a file.
++func linkCount(fi os.FileInfo) uint64 {
++	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
++		return uint64(st.Nlink)
++	}
++	return 1
++}
 diff --git a/internal/hbs/tall_test.go b/internal/hbs/tall_test.go
 new file mode 100644
 index 0000000..75cb5fc
@@ -2037,10 +2067,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..0af8f30
+index 0000000..e9c70de
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,324 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -2079,6 +2109,7 @@ index 0000000..0af8f30
 +	anchored, anchorSkipped             atomic.Int64
 +	omitted                             atomic.Int64
 +	signError                           atomic.Value // the last signing error of the hash-based key
++	allocFailed                         atomic.Int64 // when the allocator last failed (Unix ns), 0 if never
 +	// The block that this process holds under the "reserve" policy: leaves
 +	// [next, end), for all logs. It lives in process memory only.
 +	blockMu    sync.Mutex
@@ -2095,9 +2126,18 @@ index 0000000..0af8f30
 +	return w.lms.signed.Load(), w.lms.reused.Load(), w.lms.rateLimited.Load(), w.lms.allocs.Load()
 +}
 +
++// lmsAllocCooloff is how long the witness does not call the allocator again
++// after it failed. A call can wait for the allocator's lock; without the pause,
++// every request would wait in turn while another process holds the lock.
++var lmsAllocCooloff = 5 * time.Second
++
 +func (w *Witness) allocLMSBlock() (uint32, error) {
++	if t := w.lms.allocFailed.Load(); t != 0 && time.Since(time.Unix(0, t)) < lmsAllocCooloff {
++		return 0, errLMSAllocator
++	}
 +	start, err := w.c.LMSAllocator.Alloc()
 +	if err != nil {
++		w.lms.allocFailed.Store(time.Now().UnixNano())
 +		w.lms.allocError.Store(err.Error())
 +		if errors.Is(err, hbs.ErrExhausted) {
 +			return 0, errLMSExhausted
@@ -2817,10 +2857,10 @@ index 0000000..1678f42
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..eba46f1
+index 0000000..d1f7572
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1887 @@
+@@ -0,0 +1,1924 @@
 +package witness
 +
 +import (
@@ -3570,6 +3610,12 @@ index 0000000..eba46f1
 +	if os.Getenv("LMS_KEY") == "hss" {
 +		// Small bottom trees, so that a run crosses many of them.
 +		s.useKey(hssKey(t, hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H10, hbs.LMOTS_SHA256_N24_W4))
++	}
++	if os.Getenv("LMS_KEY") == "hss15" {
++		// A top tree of height 15 over bottom trees of height 10. With
++		// LMS_BLOCK=1024 a block is a whole bottom tree, so no two processes
++		// share one: the allocation pattern of RFC 8554, Section 9.2.
++		s.useKey(hssKey(t, hbs.LMS_SHA256_M24_H15, hbs.LMS_SHA256_M24_H10, hbs.LMOTS_SHA256_N24_W4))
 +	}
 +	o := &releaseOracle{byLeaf: map[uint32][]byte{}, v: hbs.NewVerifierAlg("example.com/witness", s.key.Alg(), s.key.PublicKey())}
 +
@@ -4706,6 +4752,37 @@ index 0000000..eba46f1
 +	clock = clock.Add(time.Minute)
 +	if code, body := addCheckpoint(t, w, l.request(1)); code != http.StatusOK {
 +		t.Fatalf("after the store works again: %d %q", code, body)
++	}
++}
++
++// After the allocator failed, the witness does not call it again for a while:
++// requests are answered at once, and do not wait for its lock one by one.
++func TestLMSAllocatorCooloff(t *testing.T) {
++	l := newFakeLog(t, "example.com/cooloff")
++	s := newLMSSetup(t, "reserve", []*fakeLog{l})
++	s.useFileAlloc(t)
++	if s.allocFile == "" {
++		t.Skip("needs the file allocator")
++	}
++	s.omit = true
++	s.alloc.Size = 1
++	w := s.start(t, nil, true)
++	if err := os.Remove(s.allocFile); err != nil {
++		t.Fatal(err)
++	}
++	calls := w.lms.allocs.Load()
++	for i := 0; i < 5; i++ {
++		l.grow(1)
++		req := l.request(int64(i))
++		if i == 0 {
++			req = request(0, nil, l.checkpoint())
++		}
++		if code, body := addCheckpoint(t, w, req); code != http.StatusOK {
++			t.Fatalf("request %d: %d %q", i, code, body)
++		}
++	}
++	if w.lms.allocs.Load() != calls || w.lms.allocFailed.Load() == 0 || w.LMSOmitted() != 5 {
++		t.Fatalf("allocs %d, omitted %d", w.lms.allocs.Load()-calls, w.LMSOmitted())
 +	}
 +}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go

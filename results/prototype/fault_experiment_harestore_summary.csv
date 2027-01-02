@@ -1,8 +1,8 @@
 policy,fault,reps,requests,lms_signed,lms_reused_M2,leaves_used,violations,runs_with_violation,cosigs_verified,bad_sigs,crashes,block_allocs
-local,ha-restore,5,9907,2826,3545,1416,1410,5,2826,0,0,0
-sector,ha-restore,5,9921,2821,3537,2281,540,5,2821,0,0,0
-cas,ha-restore,5,9916,2825,3563,2556,268,5,2825,0,0,77
-reserve,ha-restore,5,9921,2820,3559,2820,0,0,2820,0,0,73
-local-ext,ha-restore,5,9918,2824,3535,1915,908,5,2824,0,0,0
-sector-ext,ha-restore,5,9921,2829,3553,2829,0,0,2829,0,0,0
-range,ha-restore,5,9950,2815,3556,2815,0,0,2815,0,0,74
+local,ha-restore,5,9901,2821,3551,1411,1409,5,2821,0,0,0
+sector,ha-restore,5,9922,2820,3547,2285,535,5,2820,0,0,0
+cas,ha-restore,5,9954,2815,3550,2604,210,5,2815,0,0,80
+reserve,ha-restore,5,9921,2815,3562,2815,0,0,2815,0,0,73
+local-ext,ha-restore,5,9916,2821,3538,1904,915,5,2821,0,0,0
+sector-ext,ha-restore,5,9907,2821,3528,2821,0,0,2821,0,0,0
+range,ha-restore,5,9931,2822,3575,2822,0,0,2822,0,0,73
