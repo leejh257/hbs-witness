@@ -1,3 +1,3 @@
 configuration,runs,bottom_tree_ready_s_mean,min,max
-Ed25519+HSS H10+H15 w4 (replace),20,1.7,1.53,2.04
-Ed25519+HSS H10+H15 w8 (replace),20,12.78,11.75,13.95
+Ed25519+HSS H10+H15 w4 (replace),20,1.91,1.68,2.16
+Ed25519+HSS H10+H15 w8 (replace),20,14.13,12.41,15.46

@@ -97,11 +97,14 @@ The hash-based cosignature is a research prototype and not a C2SP-specified cosi
 its signed-note signature type is `0xff` followed by an identifier (see above).
 
 `results/prototype/go_test_final.log` holds the output of `go test ./internal/hbs/
-./internal/witness/` on the final patch. The fault, allocator, anchor, replay and process
-experiments (`run_experiments.sh alloc anchor faults replay proc`) were run with the final
-patch. The latency sessions (`latency`, `range`) predate its last revision, which computes
-the hash-based line separately from the other lines, checks the lock file at each
-allocation and verifies the top-tree signature at each new bottom tree. `TestLMSAnchorReuseAge` covers the last change to the patch, the age at which a stored anchor is reused after a failed commit; that change was followed by the tests and by the anchor run of the fault experiment (`fault_experiment_anchor.jsonl`) only.
+./internal/witness/` on the final patch. All experiments and latency sessions
+(`run_experiments.sh` with every group) were run on 2 and 3 January 2027 with the code of
+the final patch. `TestRFC9858Vector` was added afterwards: it verifies test case 1 of
+RFC 9858, Appendix A (SHA-256/192, LMS_SHA256_M24_H5 with LMOTS_SHA256_N24_W8), with the
+bytes of the reference implementation (github.com/cisco/hash-sigs, branch `192`); it adds
+one test file and changes no other. The RFC's test case for `w = 4` and height 20 is not
+included. `TestLMSAnchorReuseAge` covers the age at which a stored anchor is reused after
+a failed commit.
 
 ## Model checking
 

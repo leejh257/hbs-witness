@@ -68,9 +68,9 @@
   "recommended_one_log_at_60s_limit": 11.20324562488479,
   "recommended_two_logs_at_60s_limit": 9.529738169815067
  },
- "replay_rate_limited": 1402,
+ "replay_rate_limited": 1400,
  "replay_rate_limited_logs": 21,
- "replay_rate_limited_share_of_growth": 0.09299425401371478,
+ "replay_rate_limited_share_of_growth": 0.09286159459286782,
  "bytes_replace_vs_today": -0.005556007733386048,
  "bytes_add_vs_today": 0.053478204739457524
 }
