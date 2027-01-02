@@ -1688,37 +1688,43 @@ index 0000000..2d39554
 +}
 diff --git a/internal/hbs/kat_test.go b/internal/hbs/kat_test.go
 new file mode 100644
-index 0000000..3f53963
+index 0000000..2eaf88b
 --- /dev/null
 +++ b/internal/hbs/kat_test.go
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,193 @@
 +package hbs
 +
 +import (
++	"bytes"
 +	"encoding/hex"
 +	"testing"
 +)
 +
-+// Test case 1 of RFC 9858, Appendix A: SHA-256/192 with LMS_SHA256_M24_H5 and
-+// LMOTS_SHA256_N24_W8, leaf 5. The bytes are those of the reference
-+// implementation (github.com/cisco/hash-sigs, branch 192, test_testvector.c,
-+// test case 3). The vector is an HSS public key and signature with one level;
-+// without the four-byte number of levels and the four-byte count of signed
-+// public keys they are the LMS public key and signature.
-+func TestRFC9858Vector(t *testing.T) {
-+	dec := func(s string) []byte {
-+		b, err := hex.DecodeString(s)
-+		if err != nil {
-+			t.Fatal(err)
-+		}
-+		return b
-+	}
-+	pub := dec(
-+		"000000010000000a00000008202122232425262728292a2b2c2d2e2f2c571450" +
-+			"aed99cfb4f4ac285da14882796618314508b12d2")
-+	msg := dec("54657374206d65737361676520666f72205348413235362d3139320a")
-+	sig := dec(
-+		"0000000000000005000000080b5040a18c1b5cabcbc85b047402ec6294a30dd8" +
++// The two test cases of RFC 9858, Appendix A, for the parameter sets that
++// this package implements (SHA-256/192). The bytes are copied from the RFC;
++// those of test case 1 are also in the reference implementation
++// (github.com/cisco/hash-sigs, branch 192, test_testvector.c). The vectors
++// are HSS public keys and signatures with one level: without the four-byte
++// number of levels and the four-byte count of signed public keys they are
++// the LMS public key and signature.
++var rfc9858 = []struct {
++	name          string
++	seed, id      string // private key of the RFC, by Appendix A of RFC 8554
++	pub, msg, sig string
++	leaf          uint32
++	text          string
++	generate      bool // compute the whole tree (height 5 only)
++}{
++	{
++		name: "A.1 LMS_SHA256_M24_H5 LMOTS_SHA256_N24_W8",
++		seed: "000102030405060708090a0b0c0d0e0f1011121314151617",
++		id:   "202122232425262728292a2b2c2d2e2f",
++		pub: "" +
++			"000000010000000a00000008202122232425262728292a2b2c2d2e2f2c571450" +
++			"aed99cfb4f4ac285da14882796618314508b12d2",
++		msg: "54657374206d65737361676520666f72205348413235362d3139320a",
++		sig: "" +
++			"0000000000000005000000080b5040a18c1b5cabcbc85b047402ec6294a30dd8" +
 +			"da8fc3dae13b9f0875f09361dc77fcc4481ea463c073716249719193614b835b" +
 +			"4694c059f12d3aedd34f3db93f3580fb88743b8b3d0648c0537b7a50e433d7ea" +
 +			"9d6672fffc5f42770feab4f98eb3f3b23fd2061e4d0b38f832860ae76673ad1a" +
@@ -1742,37 +1748,141 @@ index 0000000..3f53963
 +			"e07fb195e3590a334ea64209942fbae338d19f152182c807d3c40b189d3fcbea" +
 +			"942f44682439b191332d33ae0b761a2a8f984b56b2ac2fd4ab08223a69ed1f77" +
 +			"19c7aa7e9eee96504b0e60c6bb5c942d695f0493eb25f80a5871cffd131d0e04" +
-+			"ffe5065bc7875e82d34b40b69dd9f3c1")
-+	if len(pub) != 4+48 || len(sig) != 4+4+4+24+26*24+4+5*24 {
-+		t.Fatalf("vector has %d and %d bytes", len(pub), len(sig))
-+	}
-+	if string(msg) != "Test message for SHA256-192\n" {
-+		t.Fatalf("message is %q", msg)
-+	}
-+	lmsPub, lmsSig := pub[4:], sig[4:]
-+	if q, err := SignatureLeaf(lmsSig); err != nil || q != 5 {
-+		t.Fatalf("leaf %d, %v", q, err)
-+	}
-+	if !Verify(lmsPub, msg, lmsSig) {
-+		t.Fatal("the signature of the RFC 9858 test case does not verify")
-+	}
-+	// A changed message, signature or key must fail.
-+	bad := append([]byte{}, msg...)
-+	bad[0] ^= 1
-+	if Verify(lmsPub, bad, lmsSig) {
-+		t.Fatal("a changed message verifies")
-+	}
-+	for _, i := range []int{12, 40, len(lmsSig) - 1} {
-+		s := append([]byte{}, lmsSig...)
-+		s[i] ^= 1
-+		if Verify(lmsPub, msg, s) {
-+			t.Fatalf("a signature changed at byte %d verifies", i)
++			"ffe5065bc7875e82d34b40b69dd9f3c1",
++		leaf: 5, text: "Test message for SHA256-192\n", generate: true,
++	},
++	{
++		name: "A.4 LMS_SHA256_M24_H20 LMOTS_SHA256_N24_W4",
++		seed: "202122232425262728292a2b2c2d2e2f3031323334353637",
++		id:   "404142434445464748494a4b4c4d4e4f",
++		pub: "" +
++			"000000010000000d00000007404142434445464748494a4b4c4d4e4f9c08a50d" +
++			"170406869892802ee4142fcdeac990f110c2460c",
++		msg: "54657374206d65737361676520666f72205348413235362f31393220773d34",
++		sig: "" +
++			"000000000000006400000007853fa6e1a65fef076acd2485505b93be9aeb2641" +
++			"e3d3805c1887f26f4bcdb6ac0337b76fa5d6603834287e010b20516f7c336df2" +
++			"134c0a981f1ec2bb7baee516e91e67d3bd16c8d945a7f2be4fd84a604ae3743e" +
++			"fc609ee0e69572e9c6d4a68250e877b75d3cae63e9d5c15a32bb3cd17045f6b3" +
++			"e195284fdd1ee3cfbe18f1cbd06ef3e7af34b1844d42dac453115a4507ed525c" +
++			"ec120d054b403c61a7e5034fac4be6ef5412d194d4b6bbc0ae6cd3fe9993d583" +
++			"ee06f4030bc832efec24d1f713f5088731b91a98491fa3adf1b322bce26df24c" +
++			"8415e3a46bdfe07a6fd48e6d951515758cd6434991098bf6949249fca338ec23" +
++			"5871dd564998d07d9b1b1b8d644e657fee8039da8fe195d129faddb12d543b86" +
++			"b0ab8cf6f26c121783f3b828d03f793b42909272f688e4ef6d46e82bdd1a02b1" +
++			"ff86c3b79920b2e6f19faf75c623242f1f2c549f84fb2f4c3ffead3120d97bae" +
++			"a507467bb2da79f132bbe15b596fdfcb70983107ebca2597de9d55bd83bcae5c" +
++			"28a85259dadb354859986e60c8afa0b10bd08a8f9ed9b1ede3377075fe0ae363" +
++			"49f7d2ed7bfc9ece0d4cd6972059329419feaf3b9a1045b6cfa4ae89b1cea895" +
++			"0aea4af870d1a3a3909ebc5a3013d6deb927abc0f95093e83cb36a9c1d6f13ad" +
++			"d19268ac7a0371f8335b0952a57fdb0141d55d937dd6ebb08fee8a5cf426ac97" +
++			"d54ee7aa17e6c57be5e62a52a6b1b986730d3a3aad8a7d327ddf883e6bc7b636" +
++			"eb2a5c4f2a635ae5bada5418d43dfedb69c0a0209334fac89d420d6ad5a2e1df" +
++			"95d26a1bfeb99a5e8455061bfdf2d6e8394caf8a4be699b8afa38e524d405333" +
++			"0af478f85bf33d3ca3a35bc96987282bd513a8f6a52db9ba36aa90882b3bf573" +
++			"fa275449d8d49eb30bed2bb17a0ecc7d8a20807f2ea3dd37acd46c713cc2ac9d" +
++			"01a20a30d6832eef86a1e26d1cad7761bf4130a6565572766026509deeddaf46" +
++			"b605452b218a4e137a7ce063b546a35c52510f0ea2cac879192ec443e43b37c5" +
++			"ffa23da7a7fc254324a3de705c771794f10ea356e5a747e5146fd804a4771980" +
++			"3c185b380e34b8dcc8269c2b073d86b2307cf90c6c3ef9271f2d53df2579f0c4" +
++			"cfb632db37a9025965f70b4616673228e98644be6576417b7a97f104350259e7" +
++			"f697408cdf8cf81a3e7741626ccdb87ad8531264cb5ceb7c8c097cec505091a3" +
++			"ee3a826c54f78169abc2e7d0a318dac10250ba940e51e79a3f572fb32bf442be" +
++			"6fd81267946e6387f9a8c705d945c653f2684655e3fa6b9ee311d8a091bef989" +
++			"8292fa272fb8761f066c23d87aa10d67871cc5419c843b796855c51ad1272e92" +
++			"64acd2035a82b12c2ddbc85adfcd7c22366a36495349391dbf0001064b8f6b28" +
++			"365445d733e48f1b058a6cb3e71bbb8df3e90406299894f4ca682943ceeba410" +
++			"b33b07716ffc18d6eab75f2d6372f1133605fa3c3ed66f2d8f7c5abe59e87d45" +
++			"00965e347523d73cb356c144827aaa22b1c72a15293c7400e02aaefcf36f68a8" +
++			"246900e6e6228e7ad19d1450c23434f1e45043dc2b6db57f20d8f5b344d4162a" +
++			"a651333287cd8bf8fac41c78d61fe2929209bfe2dc5a2f80205c043b22e540a2" +
++			"9f0ea0a5ff529e55bf1dfe4296fc4bb4ac2e875322ab115db479fe979d64f784" +
++			"09af4ec3ad3b758fff83af1b9c48e90ca39366f426c2fb921df55c72786a9217" +
++			"723945a1ac1a66af7def4f8b367001732cce0e5bac91ac9d603807f8bab105b4" +
++			"6d315d4cb88feb1c8686884b0000000d13d1a8ef00c5811c15c4d774fdcf7515" +
++			"5315aff53ebdff8fb6a54f12c165963dd5690cc9842b0e2190afc5443497584c" +
++			"832155599d00aced84bb3b59170396f7db4fa84aa8577f76cf9367d6e99d3d5b" +
++			"e3555d7156b004f2002f505681b1ad229b9b46a666672aa8ee662c3a0456a9ad" +
++			"da7a44fbaca46789577dcd36dc5cdff34b864d0a32492a0acbcaa6c011748f20" +
++			"5b91ab2ab84f2333fb3e3b9acaecdac38b58aa5f32e718e225631ed6674cccb8" +
++			"c119acbd4992ab3130a6e912deec59835ab52fbc549430f8b403e4a2a51cc7f4" +
++			"6fc143d365763aa1708fd25bcd657a790e54718d970906242a3b8a97dff18e91" +
++			"a44c4ba818a8dd2d242251265b023b826077eb740f6682e6c4ada2b85a67988d" +
++			"406132c2ad899099e44cfe610c3a5af70b406224411a59597e5dda0f31cd16c9" +
++			"14b67e96141661f0074f43eb02273481bc324ded26c64f2388559d8c8bd0ef8b" +
++			"34ca4afebfac2a689b4246c264241488dcf922350dc44f7bc09d57dc1126291b" +
++			"2318810e0f44801c071e572fd032c780f44c9503a4c03c37417dc96422ba0849" +
++			"c37956f9fd5d33ea4fcab84276effec652ca77d7d47ac93c633d99e0a236f03d" +
++			"5587d1990ffaef737fced1f5cdd8f373844e9f316aad41a0b12302639f83a2d7" +
++			"4c9fe30d305a942bc0c30352a5e44dfb",
++		leaf: 100, text: "Test message for SHA256/192 w=4",
++	},
++}
++
++func TestRFC9858Vectors(t *testing.T) {
++	dec := func(s string) []byte {
++		b, err := hex.DecodeString(s)
++		if err != nil {
++			t.Fatal(err)
 +		}
++		return b
 +	}
-+	p := append([]byte{}, lmsPub...)
-+	p[len(p)-1] ^= 1
-+	if Verify(lmsPub[:len(lmsPub)-1], msg, lmsSig) || Verify(p, msg, lmsSig) {
-+		t.Fatal("a changed public key verifies")
++	for _, c := range rfc9858 {
++		t.Run(c.name, func(t *testing.T) {
++			pub, msg, sig := dec(c.pub), dec(c.msg), dec(c.sig)
++			if string(msg) != c.text {
++				t.Fatalf("message is %q", msg)
++			}
++			if len(pub) != 4+48 || pub[3] != 1 || sig[3] != 0 {
++				t.Fatalf("not a one-level HSS key and signature")
++			}
++			lmsPub, lmsSig := pub[4:], sig[4:]
++			if q, err := SignatureLeaf(lmsSig); err != nil || q != c.leaf {
++				t.Fatalf("leaf %d, %v", q, err)
++			}
++			if !Verify(lmsPub, msg, lmsSig) {
++				t.Fatal("the signature of the RFC does not verify")
++			}
++			// A changed message, signature or key must fail.
++			bad := append([]byte{}, msg...)
++			bad[0] ^= 1
++			if Verify(lmsPub, bad, lmsSig) {
++				t.Fatal("a changed message verifies")
++			}
++			for _, i := range []int{12, 40, len(lmsSig) - 1} {
++				s := append([]byte{}, lmsSig...)
++				s[i] ^= 1
++				if Verify(lmsPub, msg, s) {
++					t.Fatalf("a signature changed at byte %d verifies", i)
++				}
++			}
++			p := append([]byte{}, lmsPub...)
++			p[len(p)-1] ^= 1
++			if Verify(lmsPub[:len(lmsPub)-1], msg, lmsSig) || Verify(p, msg, lmsSig) {
++				t.Fatal("a changed public key verifies")
++			}
++			if !c.generate {
++				return
++			}
++			// Key generation and signing from the private key of the RFC.
++			var id [16]byte
++			copy(id[:], dec(c.id))
++			lt, ot := uint32(pub[7]), uint32(pub[11])
++			k, err := NewPrivateKey(lt, ot, dec(c.seed), id)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !bytes.Equal(k.PublicKey(), lmsPub) {
++				t.Fatalf("public key %x, want %x", k.PublicKey(), lmsPub)
++			}
++			own, err := k.SignAt(c.leaf, msg)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !bytes.Equal(own, lmsSig) {
++				t.Fatalf("signature differs from the RFC's")
++			}
++		})
 +	}
 +}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go

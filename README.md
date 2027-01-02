@@ -99,11 +99,11 @@ its signed-note signature type is `0xff` followed by an identifier (see above).
 `results/prototype/go_test_final.log` holds the output of `go test ./internal/hbs/
 ./internal/witness/` on the final patch. All experiments and latency sessions
 (`run_experiments.sh` with every group) were run on 2 and 3 January 2027 with the code of
-the final patch. `TestRFC9858Vector` was added afterwards: it verifies test case 1 of
-RFC 9858, Appendix A (SHA-256/192, LMS_SHA256_M24_H5 with LMOTS_SHA256_N24_W8), with the
-bytes of the reference implementation (github.com/cisco/hash-sigs, branch `192`); it adds
-one test file and changes no other. The RFC's test case for `w = 4` and height 20 is not
-included. `TestLMSAnchorReuseAge` covers the age at which a stored anchor is reused after
+the final patch. `TestRFC9858Vectors` was added afterwards: it checks the two test cases of RFC 9858,
+Appendix A, for SHA-256/192 (A.1: LMS_SHA256_M24_H5 with LMOTS_SHA256_N24_W8; A.4:
+LMS_SHA256_M24_H20 with LMOTS_SHA256_N24_W4). Both signatures verify, and from the private
+key of A.1 the implementation computes the RFC's public key and signature byte for byte.
+It adds one test file and changes no other. `TestLMSAnchorReuseAge` covers the age at which a stored anchor is reused after
 a failed commit.
 
 ## Model checking
