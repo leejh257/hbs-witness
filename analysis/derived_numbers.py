@@ -111,6 +111,12 @@ for name, starts in (("rfc8554_h15_h10_one_process", r), ("rfc8554_h15_h10_two_r
                      ("rfc8554_h15_h10_ten_restarts", 10.0)):
     sens[name] = d_o + anchors + starts * 1024
 sens["blocks_two_replicas"] = d_o + anchors + 2 * waste
+# the recommended setting (a block of a whole bottom tree of 1,024 leaves), one process
+rec = d_o + anchors + r * 1024
+sens["recommended_twice_the_demand"] = 2 * rec
+sens["recommended_one_log_at_60s_limit"] = rec + 1440
+sens["recommended_two_logs_at_60s_limit"] = rec + 2880
+res["recommended_busy_logs_for_ten_years"] = int((K / 3652.5 - d_o - r * 1024) // 288)
 res["sensitivity_leaves_per_day"] = sens
 res["sensitivity_years"] = {k: years(v) for k, v in sens.items()}
 

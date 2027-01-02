@@ -2067,10 +2067,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..e9c70de
+index 0000000..8da4b16
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,327 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -2324,11 +2324,14 @@ index 0000000..e9c70de
 +		last = t
 +	}
 +	if found {
-+		if t := time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0); t.After(last) {
-+			last = t
++		made := time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0)
++		if made.After(last) {
++			last = made
 +		}
++		// The age of a stored cosignature is counted from its own timestamp,
++		// not from a later leaf that was taken without a commit.
 +		if newSize == knownN && newHash == knownHash && w.c.LMSIdempotent &&
-+			(w.c.LMSMaxReuseAge == 0 || now.Sub(last) < w.c.LMSMaxReuseAge) {
++			(w.c.LMSMaxReuseAge == 0 || now.Sub(made) < w.c.LMSMaxReuseAge) {
 +			return line, nil, nil, nil
 +		}
 +	}

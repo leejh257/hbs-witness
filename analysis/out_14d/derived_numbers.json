@@ -29,6 +29,7 @@
  "years_anchor_only_no_reuse_without_top5": 14.198528970812399,
  "days_neither_mechanism": 59.445899996346995,
  "days_busy_logs_every_request": 64.71826138003094,
+ "recommended_busy_logs_for_ten_years": 22,
  "sensitivity_leaves_per_day": {
   "measured": 5662.588336863031,
   "all_17_listed_busy_logs": 6526.588336863031,
@@ -43,7 +44,10 @@
   "rfc8554_h15_h10_one_process": 6760.036948124602,
   "rfc8554_h15_h10_two_replicas": 7930.6488001369435,
   "rfc8554_h15_h10_ten_restarts": 15829.42509611226,
-  "blocks_two_replicas": 5735.7515776138025
+  "blocks_two_replicas": 5735.7515776138025,
+  "recommended_twice_the_demand": 13520.073896249203,
+  "recommended_one_log_at_60s_limit": 8200.036948124602,
+  "recommended_two_logs_at_60s_limit": 9640.036948124602
  },
  "sensitivity_years": {
   "measured": 16.223504623305036,
@@ -59,7 +63,10 @@
   "rfc8554_h15_h10_one_process": 13.589722773402402,
   "rfc8554_h15_h10_two_replicas": 11.583797287982826,
   "rfc8554_h15_h10_ten_restarts": 5.803560616079058,
-  "blocks_two_replicas": 16.016563273332917
+  "blocks_two_replicas": 16.016563273332917,
+  "recommended_twice_the_demand": 6.794861386701201,
+  "recommended_one_log_at_60s_limit": 11.20324562488479,
+  "recommended_two_logs_at_60s_limit": 9.529738169815067
  },
  "replay_rate_limited": 1402,
  "replay_rate_limited_logs": 21,

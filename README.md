@@ -101,7 +101,7 @@ its signed-note signature type is `0xff` followed by an identifier (see above).
 experiments (`run_experiments.sh alloc anchor faults replay proc`) were run with the final
 patch. The latency sessions (`latency`, `range`) predate its last revision, which computes
 the hash-based line separately from the other lines, checks the lock file at each
-allocation and verifies the top-tree signature at each new bottom tree.
+allocation and verifies the top-tree signature at each new bottom tree. The last change to the patch, the age at which a stored anchor is reused after a failed commit, was followed by the tests and by the anchor run of the fault experiment (`fault_experiment_anchor.jsonl`) only.
 
 ## Model checking
 
