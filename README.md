@@ -25,7 +25,7 @@ The prototype is driven by these tests. The LMS settings are fields of the witne
 package's `Config`; they are not wired into the configuration file of the `sunlight`
 command.
 
-All experiments of the paper, from the root of the patched checkout (about one hour on
+All experiments of the paper, from the root of the patched checkout (about an hour and a half on
 two cores; paths must be absolute, because `go test` runs in the package directory):
 
     python3 /abs/hbs-witness/analysis/make_replay_logs.py \
@@ -33,7 +33,7 @@ two cores; paths must be absolute, because `go test` runs in the package directo
     OUT=/abs/out REPLAY=/abs/replay_logs.json bash /abs/hbs-witness/results/prototype/run_experiments.sh
     cp /abs/hbs-witness/results/prototype/summarize.py /abs/out/ && python3 /abs/out/summarize.py
 
-`run_experiments.sh` takes group names to run a part: `alloc faults latency range replay anchor`.
+`run_experiments.sh` takes group names to run a part: `alloc faults proc latency range replay anchor`.
 `replay_logs.json` lists `{"origin", "signed", "grow", "busy"}` with rates per day.
 What each group runs, and the variables the tests read:
 
@@ -42,6 +42,7 @@ What each group runs, and the variables the tests read:
 | `alloc` | `TestFileAllocatorProcesses` (`internal/hbs`): several OS processes draw blocks from one allocator file | `HBS_ALLOC_PROCS` (8) |
 | `alloc` | `TestAllocatorCost`: time of one durable block allocation | `LMS_ALLOC_DIR` selects the volume |
 | `faults` | `TestLMSExperiment`: four policies (`local`, `sector`, `cas`, `reserve`) x faults, 1,500 steps | `LMS_REPS` (5), `LMS_STEPS`, `LMS_KEY=hss` (two-level key with small bottom trees), `LMS_ANCHOR=1` (fastest log in anchor mode), `LMS_BLOCK` (leaves per block, 64), `LMS_EXT=1` (the baselines `local` and `sector` with their counter files left out of the restore; results in `fault_experiment_ext.jsonl`), `LMS_RANGE=1` (`range`: reservation with one allocator file per replica over a fixed half of the key; results in `fault_experiment_range.jsonl`), `LMS_FAULTS=ha-restore` (two replicas and a restore in the same run, for every configuration; results in `fault_experiment_harestore.jsonl`) |
+| `proc` | `TestLMSProcKill` (`lms_proc_test.go`): two witnesses as separate OS processes that share an SQLite store and serve HTTP; a third process plays six logs and kills a witness with SIGKILL every 100 to 500 ms; five policies, three runs of two minutes each; results in `proc_kill.jsonl` | `LMS_PROC=1`, `LMS_PROC_SECONDS` (120), `LMS_REPS` (3), `LMS_PROC_POLICIES`, `LMS_PROC_DIR` (volume for the store, the key and the allocator files) |
 | `latency` | `TestLMSLatency`: response size and latency per configuration, five sessions | `LMS_LAT_REPS`, `LMS_LAT_N` (2,000; 300 with SQLite), `LMS_STORE=sqlite`, `LMS_VERIFY=1` (verify before release), `LMS_TALL=1` (adds the height-20 tree) |
 | `range` | `TestLMSLatency` for the three ways of keeping the state of a single tree (`reserve`, `sector`, `range`, and `sector` with its counter file overwritten in place and flushed once), five sessions of their own; results in `latency_range_sessions.jsonl` | `LMS_LAT_MODES` (parts of mode names, separated by semicolons) |
 | `replay` | `TestLMSReplay`: the measured workload, three runs | `LMS_REPLAY` (absolute path), `LMS_REPLAY_BLOCK` (64, 256), `LMS_REPLAY_MININTV` (rate limit in seconds; 60, and one run without), `LMS_REPLAY_RESTARTS` |
@@ -50,7 +51,12 @@ What each group runs, and the variables the tests read:
 Every experiment uses the durable allocator and keeps the root records of the two-level
 key on disk; `LMS_ALLOC=mem` and `LMS_KEYDIR=mem` switch back
 to memory. The replicas of the fault experiments are two witness instances in one test
-process that share the store, each with its own handle on the allocator file.
+process that share the store, each with its own handle on the allocator file; the
+process experiment (`proc`) runs them as separate processes instead.
+
+`Config.LMSOmitOnRefusal` (add configuration, `reserve` policy) answers a request that the
+rate limit would refuse, or for which the allocator gives no leaf, without the hash-based
+cosignature instead of failing it; `TestLMSOmitOnRefusal` checks it.
 
 The allocator is a file that is created once for a key (`hbs.CreateFileAllocator`, or `hbs.CreateFileAllocatorAt` for a range of the key that belongs to one host; `TestFileAllocatorRanges` checks two such ranges on one machine; `TestRootRecordRace` forces the interleaving of two processes that record the same new bottom tree), names
 the key and carries a checksum. It is updated under an exclusive lock (flock; Linux, macOS

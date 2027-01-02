@@ -60,6 +60,28 @@ def latency(name="latency_sessions"):
             w.writerow([k, len(v), round(st.mean(v), 2), round(min(v), 2), round(max(v), 2)])
     return out
 
+def proc(name="proc_kill"):
+    """Two witness processes killed at random moments: one row per policy."""
+    rows = [json.loads(l) for l in open(here / f"{name}.jsonl")]
+    g = collections.OrderedDict()
+    for r in rows:
+        g.setdefault(r["Policy"], []).append(r)
+    with open(here / f"{name}_summary.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow("policy runs seconds_per_run kills requests responses cosignatures distinct_leaves violations "
+                   "runs_with_violation bad_sigs duplicates refused unreachable blocks".split())
+        for p, rs in g.items():
+            s = lambda k: sum(r[k] for r in rs)
+            w.writerow([p, len(rs), rs[0]["Seconds"], s("Kills"), s("Requests"), s("Responses"), s("Cosigs"), s("Leaves"),
+                        s("Violations"), sum(r["Violations"] > 0 for r in rs), s("BadSigs"), s("Duplicates"),
+                        s("Refused"), s("Unreachable"), s("Blocks")])
+    return rows
+
+if (here / "proc_kill.jsonl").exists():
+    rows = proc()
+    print("proc_kill runs", len(rows), "kills", sum(r["Kills"] for r in rows), "cosignatures", sum(r["Cosigs"] for r in rows),
+          "bad", sum(r["BadSigs"] for r in rows))
+
 tot = 0
 for n in ["fault_experiment", "fault_experiment_hss", "fault_experiment_anchor", "fault_experiment_ext", "fault_experiment_range", "fault_experiment_harestore"]:
     rows = fault(n)

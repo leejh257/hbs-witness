@@ -1822,10 +1822,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..9643396
+index 0000000..11e880d
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,255 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -1858,6 +1858,7 @@ index 0000000..9643396
 +type lmsStats struct {
 +	signed, reused, rateLimited, allocs atomic.Int64
 +	anchored, anchorSkipped             atomic.Int64
++	omitted                             atomic.Int64
 +	// The block that this process holds under the "reserve" policy: leaves
 +	// [next, end), for all logs. It lives in process memory only.
 +	blockMu    sync.Mutex
@@ -1891,8 +1892,31 @@ index 0000000..9643396
 +// produced. It returns either a stored cosignature line to carry over (when
 +// the tree did not grow and LMSIdempotent is set), or a signer armed with the
 +// leaf chosen by the configured policy. It must be called with l.mu held.
++//
++// With LMSOmitOnRefusal, a request that the rate limit would refuse, or for
++// which the allocator gives no leaf, gets no hash-based cosignature instead of
++// an error: omitLMS returns the mark to store with the checkpoint, which
++// carries the time of the log's last hash-based cosignature to the next
++// request, as in anchor mode.
 +func (w *Witness) prepareLMSLocked(l *logState, stored []byte, knownN int64, knownHash tlog.Hash,
-+	newSize int64, newHash tlog.Hash) ([]byte, *hbs.ArmedSigner, error) {
++	newSize int64, newHash tlog.Hash) ([]byte, *hbs.ArmedSigner, []byte, error) {
++	reuse, armed, last, err := w.prepareLMS(l, stored, knownN, knownHash, newSize, newHash)
++	if err != nil && w.c.LMSOmitOnRefusal && (err == errLMSRateLimited || err == errLMSAllocator || err == errLMSExhausted) {
++		w.lms.omitted.Add(1)
++		var mark []byte
++		if !last.IsZero() {
++			mark = hbs.AnchorMark(w.s3.Name(), w.s3.KeyHash(), last)
++		}
++		return nil, nil, mark, nil
++	}
++	return reuse, armed, nil, err
++}
++
++// prepareLMS also returns the time of the log's last hash-based cosignature,
++// from the stored cosignature or, if the stored checkpoint has none, from the
++// mark that LMSOmitOnRefusal left with it.
++func (w *Witness) prepareLMS(l *logState, stored []byte, knownN int64, knownHash tlog.Hash,
++	newSize int64, newHash tlog.Hash) ([]byte, *hbs.ArmedSigner, time.Time, error) {
 +
 +	name, kh := w.s3.Name(), w.s3.KeyHash()
 +	// The stored LMS cosignature carries the time it was made, so both rules
@@ -1900,16 +1924,20 @@ index 0000000..9643396
 +	now := w.s3.Now()
 +	cs, line, found := hbs.FindCosignature(stored, name, kh)
 +	var age time.Duration
++	var last time.Time
 +	if found {
-+		age = now.Sub(time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0))
++		last = time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0)
++		age = now.Sub(last)
++	} else if t, ok := hbs.FindAnchorMark(stored, name, kh); ok && w.c.LMSOmitOnRefusal {
++		last = t
 +	}
 +	if w.c.LMSIdempotent && found && newSize == knownN && newHash == knownHash &&
 +		(w.c.LMSMaxReuseAge == 0 || age < w.c.LMSMaxReuseAge) {
-+		return line, nil, nil
++		return line, nil, last, nil
 +	}
-+	if w.c.LMSMinInterval > 0 && found && age < w.c.LMSMinInterval {
++	if w.c.LMSMinInterval > 0 && !last.IsZero() && now.Sub(last) < w.c.LMSMinInterval {
 +		w.lms.rateLimited.Add(1)
-+		return nil, nil, errLMSRateLimited
++		return nil, nil, last, errLMSRateLimited
 +	}
 +
 +	var q uint32
@@ -1918,19 +1946,19 @@ index 0000000..9643396
 +		// The leaf is committed by the same compare-and-swap as the
 +		// checkpoint: it is the one after the leaf in the stored cosignature.
 +		bs := w.c.LMSAllocator.BlockSize()
-+		if last, ok := w.s3.LastLeaf(stored); ok && (last+1)%bs != 0 {
-+			q = last + 1
++		if prev, ok := w.s3.LastLeaf(stored); ok && (prev+1)%bs != 0 {
++			q = prev + 1
 +		} else {
 +			start, err := w.allocLMSBlock()
 +			if err != nil {
-+				return nil, nil, err
++				return nil, nil, last, err
 +			}
 +			q = start
 +		}
 +	case "reserve":
 +		var err error
 +		if q, err = w.reserveLeaf(); err != nil {
-+			return nil, nil, err
++			return nil, nil, last, err
 +		}
 +	case "local":
 +		// Baseline: a per-process counter over a fixed sector per log,
@@ -1952,20 +1980,20 @@ index 0000000..9643396
 +		}
 +		if v < sector*w.c.LMSSector || uint64(v) >= (uint64(sector)+1)*uint64(w.c.LMSSector) {
 +			st.mu.Unlock()
-+			return nil, nil, errLMSExhausted // outside the log's sector, or the sector is used up
++			return nil, nil, last, errLMSExhausted // outside the log's sector, or the sector is used up
 +		}
 +		st.Next[l.origin] = v + 1
 +		err := st.saveLocked()
 +		st.mu.Unlock()
 +		if err != nil {
-+			return nil, nil, fmtErrorf("internal error: failed to persist the LMS leaf counter")
++			return nil, nil, last, fmtErrorf("internal error: failed to persist the LMS leaf counter")
 +		}
 +		q = v
 +	}
 +	if q >= w.s3.Key().Leaves() {
-+		return nil, nil, errLMSExhausted
++		return nil, nil, last, errLMSExhausted
 +	}
-+	return nil, w.s3.Armed(q), nil
++	return nil, w.s3.Armed(q), last, nil
 +}
 +
 +// reserveLeaf takes the next leaf of the block that this process holds, or of
@@ -1992,6 +2020,10 @@ index 0000000..9643396
 +	s, _ := w.lms.allocError.Load().(string)
 +	return s
 +}
++
++// LMSOmitted reports how many responses went out without a hash-based
++// cosignature under LMSOmitOnRefusal.
++func (w *Witness) LMSOmitted() int64 { return w.lms.omitted.Load() }
 +
 +// AnchorStats reports how many checkpoints of anchor-mode logs got a
 +// hash-based cosignature and how many did not.
@@ -2049,12 +2081,468 @@ index 0000000..9643396
 +	}
 +	return nil, w.s3.Armed(q), nil, nil
 +}
+diff --git a/internal/witness/lms_proc_test.go b/internal/witness/lms_proc_test.go
+new file mode 100644
+index 0000000..7e54c59
+--- /dev/null
++++ b/internal/witness/lms_proc_test.go
+@@ -0,0 +1,450 @@
++package witness
++
++import (
++	"bytes"
++	"context"
++	"crypto/ed25519"
++	"crypto/mldsa"
++	"crypto/rand"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	mrand "math/rand/v2"
++	"net"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"crawshaw.io/sqlite"
++	"crawshaw.io/sqlite/sqlitex"
++
++	"filippo.io/sunlight/internal/ctlog"
++	"filippo.io/sunlight/internal/hbs"
++	"golang.org/x/mod/sumdb/note"
++)
++
++// This file holds the process experiment: two witnesses run as separate
++// operating-system processes that share an SQLite store, and are killed with
++// SIGKILL at random moments while they serve requests over HTTP. It checks
++// the fault experiment of lms_test.go, which runs its replicas in one process
++// and injects crashes at one point of a request, against real processes that
++// die anywhere.
++
++// procConfig is what the parent writes for its witness processes.
++type procConfig struct {
++	Policy   string
++	Ed, ML   []byte // key seeds
++	Seed     []byte // seed of the hash-based key
++	I        [16]byte
++	Block    uint32
++	Replicas uint32
++	Logs     []Log
++}
++
++const procWitnessName = "example.com/witness"
++
++func procKey(c *procConfig, dir string) *hbs.HSSKey {
++	// Two levels of height 10: a bottom tree is used up after 1,024
++	// signatures, so the processes certify new bottom trees often.
++	k, err := hbs.NewHSSKey(hbs.LMS_SHA256_M24_H10, hbs.LMS_SHA256_M24_H10, hbs.LMOTS_SHA256_N24_W4, c.Seed, c.I)
++	if err != nil {
++		panic(err)
++	}
++	k.Dir = filepath.Join(dir, "key")
++	return k
++}
++
++// TestLMSProcChild is one witness process of TestLMSProcKill. It serves
++// add-checkpoint requests until it is killed.
++func TestLMSProcChild(t *testing.T) {
++	dir := os.Getenv("LMS_PROC_CHILD")
++	if dir == "" {
++		t.Skip("a helper process of TestLMSProcKill")
++	}
++	replica, _ := strconv.Atoi(os.Getenv("LMS_PROC_REPLICA"))
++	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var c procConfig
++	if err := json.Unmarshal(raw, &c); err != nil {
++		t.Fatal(err)
++	}
++	ml, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), c.ML)
++	if err != nil {
++		t.Fatal(err)
++	}
++	store, err := ctlog.NewSQLiteBackend(context.Background(), filepath.Join(dir, "lock.db"), slog.New(slog.DiscardHandler))
++	if err != nil {
++		t.Fatal(err)
++	}
++	key := procKey(&c, dir)
++	cfg := &Config{
++		Name: procWitnessName, KeyEd25519: ed25519.NewKeyFromSeed(c.Ed), KeyMLDSA44: ml,
++		Backend: newMemBackend(), Lock: store, Log: slog.New(slog.DiscardHandler),
++		KeyLMS: key, LMSReplaceMLDSA: true, LMSIdempotent: true, LMSSector: 4096,
++	}
++	alloc := func(path string, limit uint32) hbs.Allocator {
++		return &hbs.FileAllocator{Path: path, Size: c.Block, Limit: limit, KeyID: hbs.KeyID(key)}
++	}
++	switch c.Policy {
++	case "reserve", "cas":
++		cfg.LMSPolicy = c.Policy
++		cfg.LMSAllocator = alloc(filepath.Join(dir, "alloc"), key.Leaves())
++	case "range":
++		cfg.LMSPolicy = "reserve"
++		part := key.Leaves() / c.Replicas
++		cfg.LMSAllocator = alloc(fmt.Sprintf("%s-%d", filepath.Join(dir, "alloc"), replica), uint32(replica+1)*part)
++	case "local", "sector":
++		cfg.LMSPolicy = "local"
++		cfg.LMSAllocator = &hbs.MemAllocator{Size: c.Block, Limit: key.Leaves()}
++		st, err := NewLocalLeafStore(filepath.Join(dir, fmt.Sprintf("leaves-%d.json", replica)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if c.Policy == "sector" {
++			st.Replicas, st.Replica = c.Replicas, uint32(replica)
++		}
++		cfg.LMSLocal = st
++	default:
++		t.Fatalf("unknown policy %q", c.Policy)
++	}
++	w, err := NewWitness(context.Background(), cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := w.AddLogs(context.Background(), "test", c.Logs); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := filepath.Join(dir, fmt.Sprintf("port-%d", replica))
++	if err := os.WriteFile(port+".tmp", []byte(strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(port+".tmp", port); err != nil {
++		t.Fatal(err)
++	}
++	http.Serve(ln, w.Handler())
++}
++
++// procChild is the parent's handle on one witness process.
++type procChild struct {
++	mu   sync.Mutex
++	cmd  *exec.Cmd
++	port atomic.Int64 // 0 while the process is down or starting
++}
++
++type procResult struct {
++	Experiment  string
++	Policy      string
++	Seconds     int
++	Replicas    int
++	Requests    int64 // requests sent, retries included
++	Responses   int64 // 200 responses received
++	Cosigs      int64 // of them with a hash-based cosignature
++	Leaves      int   // distinct leaves in those cosignatures
++	Violations  int   // leaves received with two different signatures
++	BadSigs     int64 // hash-based cosignatures that do not verify
++	Kills       int64
++	Duplicates  int64 // requests sent to both processes at once
++	Refused     int64 // 409 and other refusals
++	Unreachable int64 // connection errors (process down or killed mid-request)
++	Blocks      int64 // blocks handed out by the allocator files, if any
++}
++
++func runProcKill(t *testing.T, policy string, seconds int, seed uint64) procResult {
++	const replicas = 2
++	base := os.Getenv("LMS_PROC_DIR")
++	dir, err := os.MkdirTemp(base, "proc-*")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	c := procConfig{Policy: policy, Ed: make([]byte, 32), ML: make([]byte, 32), Seed: make([]byte, 32),
++		Block: 64, Replicas: replicas}
++	rand.Read(c.Ed)
++	rand.Read(c.ML)
++	rand.Read(c.Seed)
++	rand.Read(c.I[:])
++	var logs []*fakeLog
++	for i := 0; i < 6; i++ {
++		l := newFakeLog(t, fmt.Sprintf("example.com/proc%d", i))
++		logs = append(logs, l)
++		c.Logs = append(c.Logs, Log{Origin: l.origin, VKey: l.vkey})
++	}
++	raw, _ := json.Marshal(c)
++	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	conn, err := sqlite.OpenConn(filepath.Join(dir, "lock.db"), 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := sqlitex.ExecTransient(conn,
++		"CREATE TABLE checkpoints (logID BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT", nil); err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++	key := procKey(&c, dir)
++	if err := os.Mkdir(key.Dir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	// The allocator files are created once, for this key, before any process
++	// starts; a process that finds none refuses to sign.
++	switch policy {
++	case "reserve", "cas":
++		if err := hbs.CreateFileAllocator(filepath.Join(dir, "alloc"), hbs.KeyID(key)); err != nil {
++			t.Fatal(err)
++		}
++	case "range":
++		for i := uint32(0); i < replicas; i++ {
++			if err := hbs.CreateFileAllocatorAt(fmt.Sprintf("%s-%d", filepath.Join(dir, "alloc"), i),
++				hbs.KeyID(key), i*(key.Leaves()/replicas)); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	cosigner := hbs.NewCosigner(procWitnessName, key)
++	verifier := cosigner.Verifier()
++
++	children := make([]*procChild, replicas)
++	start := func(i int) {
++		ch := children[i]
++		port := filepath.Join(dir, fmt.Sprintf("port-%d", i))
++		os.Remove(port)
++		cmd := exec.Command(os.Args[0], "-test.run=^TestLMSProcChild$", "-test.timeout=0")
++		cmd.Env = append(os.Environ(), "LMS_PROC_CHILD="+dir, "LMS_PROC_REPLICA="+strconv.Itoa(i))
++		if err := cmd.Start(); err != nil {
++			t.Fatal(err)
++		}
++		ch.cmd = cmd
++		for wait := 0; wait < 3000; wait++ {
++			if b, err := os.ReadFile(port); err == nil {
++				p, _ := strconv.Atoi(string(b))
++				ch.port.Store(int64(p))
++				return
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++		t.Fatalf("witness process %d did not start", i)
++	}
++	kill := func(i int) {
++		ch := children[i]
++		ch.port.Store(0)
++		ch.cmd.Process.Kill() // SIGKILL
++		ch.cmd.Wait()
++	}
++	for i := range children {
++		children[i] = &procChild{}
++		start(i)
++	}
++
++	res := procResult{Experiment: "proc-kill", Policy: policy, Seconds: seconds, Replicas: replicas}
++	var requests, responses, cosigs, badSigs, kills, duplicates, refused, unreachable atomic.Int64
++	var mu sync.Mutex // guards byLeaf and violations
++	byLeaf := map[uint32][]byte{}
++	violations := 0
++	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++	post := func(i int, body string) (int, string) {
++		requests.Add(1)
++		port := children[i].port.Load()
++		if port == 0 {
++			unreachable.Add(1)
++			return 0, ""
++		}
++		resp, err := client.Post(fmt.Sprintf("http://127.0.0.1:%d/add-checkpoint", port), "text/plain", strings.NewReader(body))
++		if err != nil {
++			unreachable.Add(1)
++			return 0, ""
++		}
++		defer resp.Body.Close()
++		b, err := io.ReadAll(resp.Body)
++		if err != nil {
++			unreachable.Add(1)
++			return 0, ""
++		}
++		return resp.StatusCode, string(b)
++	}
++	// record checks a response that reached the log: what it carries has left
++	// the witness, so it counts as released.
++	record := func(cp []byte, body string) {
++		responses.Add(1)
++		full := append(append([]byte{}, cp...), body...)
++		cs, _, ok := hbs.FindCosignature(full, cosigner.Name(), cosigner.KeyHash())
++		if !ok {
++			return
++		}
++		cosigs.Add(1)
++		if _, err := note.Open(full, note.VerifierList(verifier)); err != nil {
++			badSigs.Add(1)
++			return
++		}
++		leaf, _ := cosigner.LastLeaf(full)
++		mu.Lock()
++		defer mu.Unlock()
++		if prev, ok := byLeaf[leaf]; ok && !bytes.Equal(prev, cs[8:]) {
++			violations++
++		}
++		byLeaf[leaf] = append([]byte(nil), cs[8:]...)
++	}
++
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	logMu := make([]sync.Mutex, len(logs))
++	known := make([]int64, len(logs))
++	for wk := 0; wk < 2; wk++ {
++		wg.Add(1)
++		go func(wk int) {
++			defer wg.Done()
++			rng := mrand.New(mrand.NewPCG(seed, uint64(wk)+1))
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++				}
++				li := rng.IntN(len(logs))
++				logMu[li].Lock()
++				l := logs[li]
++				if rng.IntN(10) != 0 { // one request in ten repeats the last size
++					l.grow(1 + rng.IntN(3))
++				}
++				cp := l.checkpoint()
++				old := known[li]
++				done := false
++				for attempt := 0; attempt < 6 && !done; attempt++ {
++					req := l.request(old)
++					if old == 0 {
++						req = request(0, nil, cp)
++					}
++					targets := []int{rng.IntN(replicas)}
++					if rng.IntN(5) == 0 { // the same request to both processes at once
++						targets = []int{0, 1}
++						duplicates.Add(1)
++					}
++					codes := make([]int, len(targets))
++					bodies := make([]string, len(targets))
++					var rw sync.WaitGroup
++					for k, target := range targets {
++						rw.Add(1)
++						go func(k, target int) {
++							defer rw.Done()
++							codes[k], bodies[k] = post(target, req)
++						}(k, target)
++					}
++					rw.Wait()
++					for k := range targets {
++						switch codes[k] {
++						case http.StatusOK:
++							record(cp, bodies[k])
++							known[li] = l.n
++							done = true
++						case http.StatusConflict:
++							refused.Add(1)
++							old, _ = strconv.ParseInt(strings.TrimSpace(bodies[k]), 10, 64)
++						case 0:
++						default:
++							refused.Add(1)
++						}
++					}
++					if !done {
++						time.Sleep(time.Duration(1+rng.IntN(20)) * time.Millisecond)
++					}
++				}
++				if !done && old > known[li] {
++					// The witness holds a size whose response was lost; the
++					// next request starts from it.
++					known[li] = old
++				}
++				logMu[li].Unlock()
++			}
++		}(wk)
++	}
++	wg.Add(1)
++	go func() { // the killer
++		defer wg.Done()
++		rng := mrand.New(mrand.NewPCG(seed, 99))
++		for {
++			select {
++			case <-stop:
++				return
++			case <-time.After(time.Duration(100+rng.IntN(400)) * time.Millisecond):
++			}
++			i := rng.IntN(replicas)
++			children[i].mu.Lock()
++			kill(i)
++			kills.Add(1)
++			time.Sleep(time.Duration(rng.IntN(100)) * time.Millisecond)
++			start(i)
++			children[i].mu.Unlock()
++		}
++	}()
++	time.Sleep(time.Duration(seconds) * time.Second)
++	close(stop)
++	wg.Wait()
++	for i := range children {
++		kill(i)
++	}
++	switch policy {
++	case "reserve", "cas":
++		if n, err := (&hbs.FileAllocator{Path: filepath.Join(dir, "alloc")}).Next(); err == nil {
++			res.Blocks = int64(n / uint64(c.Block))
++		}
++	case "range":
++		for i := uint32(0); i < replicas; i++ {
++			if n, err := (&hbs.FileAllocator{Path: fmt.Sprintf("%s-%d", filepath.Join(dir, "alloc"), i)}).Next(); err == nil {
++				res.Blocks += int64((n - uint64(i)*uint64(key.Leaves()/replicas)) / uint64(c.Block))
++			}
++		}
++	}
++	res.Requests, res.Responses, res.Cosigs, res.BadSigs = requests.Load(), responses.Load(), cosigs.Load(), badSigs.Load()
++	res.Kills, res.Duplicates, res.Refused, res.Unreachable = kills.Load(), duplicates.Load(), refused.Load(), unreachable.Load()
++	res.Leaves, res.Violations = len(byLeaf), violations
++	return res
++}
++
++// TestLMSProcKill runs two witness processes per policy and kills them at
++// random moments. Set LMS_PROC=1; LMS_PROC_SECONDS (default 60) is the length
++// of one run, LMS_PROC_POLICIES the policies, LMS_REPS the repetitions and
++// LMS_PROC_DIR the directory for the store, the key and the allocator files.
++func TestLMSProcKill(t *testing.T) {
++	if os.Getenv("LMS_PROC") == "" {
++		t.Skip("set LMS_PROC=1 to run the process experiment")
++	}
++	seconds, _ := strconv.Atoi(os.Getenv("LMS_PROC_SECONDS"))
++	if seconds == 0 {
++		seconds = 60
++	}
++	reps, _ := strconv.Atoi(os.Getenv("LMS_REPS"))
++	if reps == 0 {
++		reps = 3
++	}
++	policies := []string{"local", "sector", "cas", "reserve", "range"}
++	if p := os.Getenv("LMS_PROC_POLICIES"); p != "" {
++		policies = strings.Split(p, ",")
++	}
++	enc := json.NewEncoder(os.Stdout)
++	for _, policy := range policies {
++		for r := 0; r < reps; r++ {
++			res := runProcKill(t, policy, seconds, uint64(r+1))
++			enc.Encode(struct {
++				procResult
++				Rep int
++			}{res, r})
++			if res.Violations > 0 && (policy == "reserve" || policy == "range") {
++				t.Errorf("%s: %d leaves released with two signatures", policy, res.Violations)
++			}
++		}
++	}
++}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..228ac52
+index 0000000..9b3ab24
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1475 @@
+@@ -0,0 +1,1613 @@
 +package witness
 +
 +import (
@@ -2271,6 +2759,7 @@ index 0000000..228ac52
 +	rangeFirst, rangeLimit uint32
 +	verify                 bool
 +	sector                 uint32
++	omit                   bool
 +}
 +
 +// useFileAlloc switches to the durable allocator, unless LMS_ALLOC=mem.
@@ -2393,6 +2882,7 @@ index 0000000..228ac52
 +		cfg.LMSMaxReuseAge = s.maxAge
 +		cfg.LMSAnchorLogs = s.anchor
 +		cfg.LMSAnchorInterval = s.anchorIntv
++		cfg.LMSOmitOnRefusal = s.omit
 +	}
 +	w, err := NewWitness(context.Background(), cfg)
 +	if err != nil {
@@ -3530,8 +4020,144 @@ index 0000000..228ac52
 +		t.Fatal("replica 5 of 2 was accepted")
 +	}
 +}
++
++// TestLMSOmitOnRefusal checks the add configuration with LMSOmitOnRefusal: a
++// request that the rate limit would refuse, or for which the allocator gives
++// no leaf, is answered with the Ed25519 and ML-DSA-44 cosignatures and without
++// a hash-based one, and the limit still holds across such answers, a restart
++// and a second replica.
++func TestLMSOmitOnRefusal(t *testing.T) {
++	l := newFakeLog(t, "example.com/omitlog")
++	s := newLMSSetup(t, "reserve", []*fakeLog{l})
++	s.omit, s.minIntv = true, time.Minute
++	s.useFileAlloc(t)
++	clock := time.Now()
++	launch := func() *Witness {
++		w := s.start(t, nil, true)
++		w.s3.Now = func() time.Time { return clock }
++		return w
++	}
++	w := launch()
++	hb, ml, ed := w.s3.Verifier(), w.s2.Verifier(), w.s1.Verifier()
++	has := func(full []byte, v note.Verifier) bool {
++		_, err := note.Open(full, note.VerifierList(v))
++		return err == nil
++	}
++	var size int64
++	// step grows the log, asks cur to cosign and reports whether the response
++	// carries the hash-based cosignature. Every response must be 200 with the
++	// two cosignatures of today's witness.
++	step := func(cur *Witness, grow int) bool {
++		t.Helper()
++		l.grow(grow)
++		cp := l.checkpoint()
++		// A replica whose cached checkpoint is stale answers 409 with the size
++		// it remembers, then fails the compare-and-swap, and then reads the
++		// stored checkpoint again (as in TestLMSAnchor).
++		var code int
++		var body string
++		old := size
++		for attempt := 0; attempt < 4; attempt++ {
++			req := l.request(old)
++			if old == 0 {
++				req = request(0, nil, cp)
++			}
++			if code, body = addCheckpoint(t, cur, req); code == http.StatusOK {
++				break
++			}
++			old = size
++			if code == http.StatusConflict {
++				old, _ = strconv.ParseInt(strings.TrimSpace(body), 10, 64)
++			}
++		}
++		if code != http.StatusOK {
++			t.Fatalf("got %d %q, want 200", code, body)
++		}
++		size += int64(grow)
++		full := append(append([]byte{}, cp...), body...)
++		if !has(full, ed) || !has(full, ml) {
++			t.Fatalf("response lacks the Ed25519 or the ML-DSA-44 cosignature:\n%s", full)
++		}
++		if strings.Contains(body, "anchor-time") {
++			t.Fatalf("the mark was returned to the log:\n%s", body)
++		}
++		for _, pub := range s.backend.m {
++			if bytes.Contains(pub, []byte("anchor-time")) {
++				t.Fatal("the mark was published")
++			}
++		}
++		return has(full, hb)
++	}
++	if !step(w, 3) {
++		t.Fatal("first checkpoint: no hash-based cosignature")
++	}
++	for i := 0; i < 5; i++ { // five checkpoints inside the interval
++		clock = clock.Add(5 * time.Second)
++		if step(w, 1) {
++			t.Fatalf("checkpoint %d inside the interval got a hash-based cosignature", i)
++		}
++	}
++	// The time of the last hash-based cosignature is in the store: a restarted
++	// process and a second replica keep the limit.
++	w2, w3 := launch(), launch()
++	clock = clock.Add(5 * time.Second)
++	if step(w2, 1) || step(w3, 1) {
++		t.Fatal("a restarted process or a second replica signed inside the interval")
++	}
++	clock = clock.Add(time.Minute)
++	if !step(w2, 1) {
++		t.Fatal("no hash-based cosignature after the interval")
++	}
++	clock = clock.Add(5 * time.Second)
++	if step(w2, 1) {
++		t.Fatal("hash-based cosignature inside the second interval")
++	}
++	var signed, limited, omitted int64
++	for _, x := range []*Witness{w, w2, w3} {
++		sg, _, rl, _ := x.LMSStats()
++		signed, limited, omitted = signed+sg, limited+rl, omitted+x.LMSOmitted()
++	}
++	// Eight responses went out without the line; an attempt that then lost
++	// its compare-and-swap is counted as well.
++	if signed != 2 || limited != omitted || omitted < 8 {
++		t.Fatalf("signed %d, rate-limited %d, omitted %d; want 2 and at least 8", signed, limited, omitted)
++	}
++	// A failed allocator: the process uses up its block and then answers
++	// without the hash-based cosignature, instead of failing the request.
++	if s.allocFile == "" {
++		return
++	}
++	s.minIntv = 0
++	s.alloc.Size = 2
++	w4 := launch()
++	if !step(w4, 1) {
++		t.Fatal("no hash-based cosignature from a new block")
++	}
++	if err := os.Remove(s.allocFile); err != nil {
++		t.Fatal(err)
++	}
++	if !step(w4, 1) {
++		t.Fatal("the block in memory was not used up")
++	}
++	for i := 0; i < 3; i++ {
++		if step(w4, 1) {
++			t.Fatal("hash-based cosignature without an allocator")
++		}
++	}
++	if w4.LMSOmitted() != 3 || w4.LMSAllocatorError() == "" {
++		t.Fatalf("omitted %d, allocator error %q", w4.LMSOmitted(), w4.LMSAllocatorError())
++	}
++	// The option is refused outside the add configuration with reservation.
++	s.replace = true
++	cfg := &Config{Name: "example.com/witness", KeyEd25519: s.ed, KeyMLDSA44: s.ml, Backend: s.backend, Lock: s.lock,
++		Log: slog.New(slog.DiscardHandler), KeyLMS: s.key, LMSPolicy: "reserve", LMSAllocator: s.alloc,
++		LMSReplaceMLDSA: true, LMSOmitOnRefusal: true}
++	if _, err := NewWitness(context.Background(), cfg); err == nil {
++		t.Fatal("LMSOmitOnRefusal accepted in the replace configuration")
++	}
++}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
-index 8abcd01..22684b7 100644
+index 8abcd01..2da86a3 100644
 --- a/internal/witness/witness.go
 +++ b/internal/witness/witness.go
 @@ -29,6 +29,7 @@ import (
@@ -3542,7 +4168,7 @@ index 8abcd01..22684b7 100644
  	"filippo.io/sunlight/internal/xaes256gcm"
  	"filippo.io/torchwood"
  	"github.com/prometheus/client_golang/prometheus"
-@@ -48,6 +49,103 @@ type Config struct {
+@@ -48,6 +49,109 @@ type Config struct {
  	Backend ctlog.Backend
  	Lock    ctlog.LockBackend
  	Log     *slog.Logger
@@ -3577,6 +4203,12 @@ index 8abcd01..22684b7 100644
 +	// LMSReplaceMLDSA cosigns with Ed25519 + LMS only, leaving out ML-DSA-44
 +	// (the "replace" configuration; the default adds LMS as a third signature).
 +	LMSReplaceMLDSA bool
++	// LMSOmitOnRefusal answers a request that LMSMinInterval would reject, or
++	// for which the allocator gives no leaf, with the Ed25519 and ML-DSA-44
++	// cosignatures and without a hash-based one, so that a log that ignores
++	// the hash-based cosignature is never refused because of it. It needs the
++	// add configuration (no LMSReplaceMLDSA) and the "reserve" policy.
++	LMSOmitOnRefusal bool
 +	// LMSAnchorLogs lists the origins of busy logs that are cosigned in anchor
 +	// mode: every checkpoint gets the Ed25519 and ML-DSA-44 cosignatures, and at
 +	// most one checkpoint per LMSAnchorInterval also gets a hash-based one. A
@@ -3646,7 +4278,7 @@ index 8abcd01..22684b7 100644
  }
  
  // backendKeyForCheckpoint computes the LockBackend key for the given log origin.
-@@ -130,6 +228,8 @@ func OriginHash(origin string) string {
+@@ -130,6 +234,8 @@ func OriginHash(origin string) string {
  type Witness struct {
  	c          *Config
  	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
@@ -3655,7 +4287,7 @@ index 8abcd01..22684b7 100644
  	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
  	ticketAEAD cipher.AEAD
  	m          metrics
-@@ -232,6 +332,9 @@ type logState struct {
+@@ -232,6 +338,9 @@ type logState struct {
  	// [logState.mirrorCheckpointLocked].
  	nextEntry        int64                  // can be -1 if not set yet
  	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
@@ -3665,7 +4297,7 @@ index 8abcd01..22684b7 100644
  }
  
  func newLogState(origin string) *logState {
-@@ -396,6 +499,40 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+@@ -396,6 +505,43 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
  	}
  
  	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
@@ -3699,6 +4331,9 @@ index 8abcd01..22684b7 100644
 +		default:
 +			return nil, fmt.Errorf("unknown LMS policy %q", config.LMSPolicy)
 +		}
++		if config.LMSOmitOnRefusal && (config.LMSReplaceMLDSA || config.LMSPolicy != "reserve") {
++			return nil, fmt.Errorf("LMSOmitOnRefusal needs the add configuration and the reserve policy")
++		}
 +		if len(config.LMSAnchorLogs) > 0 && (config.LMSPolicy != "reserve" || config.LMSAnchorInterval <= 0) {
 +			return nil, fmt.Errorf("LMS anchor mode needs the reserve policy and an interval")
 +		}
@@ -3706,7 +4341,7 @@ index 8abcd01..22684b7 100644
  
  	if config.MirrorName != "" {
  		if config.MirrorName == config.Name {
-@@ -764,6 +901,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+@@ -764,6 +910,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
  		return
  	}
  	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
@@ -3718,7 +4353,7 @@ index 8abcd01..22684b7 100644
  	if err, ok := err.(*conflictError); ok {
  		rw.Header().Set("Content-Type", "text/x.tlog.size")
  		rw.WriteHeader(http.StatusConflict)
-@@ -895,9 +1037,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -895,9 +1046,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
  	// Include the log's signature that we verified, but not any unverified
  	// signatures, which might be maliciously crafted to collide with our signature.
@@ -3734,7 +4369,7 @@ index 8abcd01..22684b7 100644
 +		if lmsAnchor {
 +			lmsReuse, lmsArmed, lmsMark, err = w.prepareAnchorLocked(ctx, l, known.Bytes, known.N, known.Hash, newSize, newHash)
 +		} else {
-+			lmsReuse, lmsArmed, err = w.prepareLMSLocked(l, known.Bytes, known.N, known.Hash, newSize, newHash)
++			lmsReuse, lmsArmed, lmsMark, err = w.prepareLMSLocked(l, known.Bytes, known.N, known.Hash, newSize, newHash)
 +		}
 +		if err != nil {
 +			return nil, err
@@ -3764,7 +4399,7 @@ index 8abcd01..22684b7 100644
  	if err != nil {
  		// Don't return the error here and below, to avoid leaking the signature
  		// before the backend compare-and-swap succeeds, which is the ultimate
-@@ -923,9 +1100,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -923,9 +1109,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  		return nil, fmtErrorf("internal error: failed to store new checkpoint")
  	}
  	l.checkpoint = newLock

@@ -3,15 +3,15 @@
 # (JSON lines) to the directory given by OUT (default: ./out). Run it from the
 # root of a Sunlight checkout with the patch applied:
 #
-#     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults latency range replay anchor]
+#     OUT=/abs/path/out bash /abs/path/run_experiments.sh [alloc faults proc latency range replay anchor]
 #
-# Without arguments every group runs (about one hour on two cores; the height-25
+# Without arguments every group runs (about an hour and a half on two cores; the height-25
 # tree of tall_test.go is separate, see the README). REPLAY must be the
 # absolute path of the file written by analysis/make_replay_logs.py.
 # summarize.py turns the results into the *_summary.csv files.
 set -u -o pipefail
 OUT=${OUT:-$PWD/out}; mkdir -p "$OUT"
-groups=${*:-alloc faults latency range replay anchor}
+groups=${*:-alloc faults proc latency range replay anchor}
 run() { # run <output file> <package> <test> [VAR=value ...]
   local out=$1 pkg=$2 test=$3; shift 3
   if ! env LMS_EXP=1 "$@" go test "$pkg" -run "^$test\$" -count=1 -v -timeout 240m | grep '^{' >> "$out"; then
@@ -37,6 +37,14 @@ faults)
   run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore
   run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore LMS_EXT=1
   run "$OUT"/fault_experiment_harestore.jsonl ./internal/witness/ TestLMSExperiment LMS_REPS=5 LMS_FAULTS=ha-restore LMS_RANGE=1 ;;
+proc)
+  # two witness processes per policy that share an SQLite store and are killed
+  # with SIGKILL at random moments (lms_proc_test.go); 15 runs of two minutes
+  rm -f "$OUT"/proc_kill.jsonl
+  if ! env LMS_PROC=1 LMS_PROC_SECONDS=120 LMS_REPS=3 LMS_PROC_DIR="${LMS_PROC_DIR:-/tmp}" \
+      go test ./internal/witness/ -run '^TestLMSProcKill$' -count=1 -v -timeout 240m | grep '^{' >> "$OUT"/proc_kill.jsonl; then
+    echo "FAILED: TestLMSProcKill" >&2; failed=1
+  fi ;;
 latency)
   rm -f "$OUT"/latency_sessions.jsonl
   for s in 1 2 3 4 5; do
