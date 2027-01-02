@@ -384,7 +384,6 @@ def figures(per, daily, days, r, rate, out):
     ax.yaxis.set_minor_formatter(FuncFormatter(lambda v, _: ""))
     ax.set_xlabel("Accepted requests per day")
     ax.set_ylabel("Tree-growing requests per day")
-    ax.set_title("Most requests of the other logs repeat a size", fontsize=9)
     ax.legend(loc="upper left", fontsize=7, handletextpad=0.3, frameon=False)
     ax.margins(0.04)
     figs["fig_rates.png"] = fig
@@ -417,12 +416,12 @@ def figures(per, daily, days, r, rate, out):
     ax.set_xlabel("Rekor entries added per minute")
     ax.set_ylabel("One-minute polls")
     ax.xaxis.set_major_formatter(human)
-    ax.set_title("Rekor adds thousands of entries every minute", fontsize=9)
     ax.margins(0.04)
     figs["fig_rekor.png"] = fig
 
     for name, fig in figs.items():
         fig.savefig(f"{out}/{name}")
+        fig.savefig(f"{out}/{name[:-4]}.pdf")  # vector copy for the journal
         try:
             check_figure(fig, f"{out}/{name}", final_width_in=fig.get_figwidth(), min_pt=7)  # noqa: F821
         except NameError:
