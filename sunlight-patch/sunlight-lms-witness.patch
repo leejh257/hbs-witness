@@ -2860,10 +2860,10 @@ index 0000000..1678f42
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..d1f7572
+index 0000000..8f632f2
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1924 @@
+@@ -0,0 +1,1991 @@
 +package witness
 +
 +import (
@@ -2875,6 +2875,7 @@ index 0000000..d1f7572
 +	"crypto/ed25519"
 +	"crypto/mldsa"
 +	"crypto/rand"
++	"encoding/binary"
 +	"encoding/json"
 +	"errors"
 +	"filippo.io/sunlight/internal/ctlog"
@@ -4786,6 +4787,72 @@ index 0000000..d1f7572
 +	}
 +	if w.lms.allocs.Load() != calls || w.lms.allocFailed.Load() == 0 || w.LMSOmitted() != 5 {
 +		t.Fatalf("allocs %d, omitted %d", w.lms.allocs.Load()-calls, w.LMSOmitted())
++	}
++}
++
++// The age of a stored cosignature is counted from its own timestamp. A leaf
++// that was taken later for an anchor that the store did not accept must not
++// make an old cosignature look young enough to be returned again.
++func TestLMSAnchorReuseAge(t *testing.T) {
++	l := newFakeLog(t, "example.com/reuseage")
++	s := newLMSSetup(t, "reserve", []*fakeLog{l})
++	s.replace = true
++	s.anchor = map[string]bool{l.origin: true}
++	s.anchorIntv = 5 * time.Minute
++	s.maxAge = 10 * time.Minute
++	var failing atomic.Bool
++	s.store = &faultyLock{LockBackend: s.lock, mode: func() int {
++		if failing.Load() {
++			return 1
++		}
++		return 0
++	}}
++	w := s.start(t, nil, true)
++	start := time.Now().Truncate(time.Second)
++	clock := start
++	w.s3.Now = func() time.Time { return clock }
++	made := func(cp []byte, body string) (time.Time, bool) {
++		full := append(append([]byte{}, cp...), body...)
++		cs, _, ok := hbs.FindCosignature(full, w.s3.Name(), w.s3.KeyHash())
++		if !ok {
++			return time.Time{}, false
++		}
++		return time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0), true
++	}
++
++	l.grow(1)
++	cp1 := l.checkpoint()
++	code, body := addCheckpoint(t, w, request(0, nil, cp1))
++	if code != http.StatusOK {
++		t.Fatalf("first checkpoint: %d %q", code, body)
++	}
++	if at, ok := made(cp1, body); !ok || !at.Equal(start) {
++		t.Fatalf("first anchor: found %v, made at %v, want %v", ok, at, start)
++	}
++
++	// After six minutes an anchor is due; the store refuses it, and its leaf
++	// is spent without a stored cosignature.
++	clock = start.Add(6 * time.Minute)
++	failing.Store(true)
++	before := w.lms.next
++	l.grow(1)
++	if code, _ := addCheckpoint(t, w, l.request(1)); code == http.StatusOK {
++		t.Fatal("a request was answered although the store refuses writes")
++	}
++	if w.lms.next == before {
++		t.Fatal("no leaf was taken for the anchor that failed")
++	}
++	failing.Store(false)
++
++	// At eleven minutes the first cosignature is older than the reuse age,
++	// though the spent leaf is only five minutes old.
++	clock = start.Add(11 * time.Minute)
++	code, body = addCheckpoint(t, w, request(1, nil, cp1))
++	if code != http.StatusOK {
++		t.Fatalf("repeat of the stored checkpoint: %d %q", code, body)
++	}
++	if at, ok := made(cp1, body); ok && at.Equal(start) {
++		t.Fatal("a cosignature older than the reuse age was returned again")
 +	}
 +}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
