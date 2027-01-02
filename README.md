@@ -3,6 +3,17 @@
 Code, data and results for the paper *Applying Stateful Hash-Based Signature
 Standards to Transparency-Log Witnesses: Workload, Design and Gaps in the Specifications*.
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25901866.svg)](https://doi.org/10.5281/zenodo.25901866)
+
+The version that the submitted manuscript describes is release `v1.0.0`, archived at
+<https://doi.org/10.5281/zenodo.25901866>. To cite the code and data:
+
+> Jaeheung Lee. hbs-witness: code and data for "Applying Stateful Hash-Based Signature
+> Standards to Transparency-Log Witnesses", version 1.0.0. Zenodo, 2027.
+> https://doi.org/10.5281/zenodo.25901866
+
+Code is under the ISC licence and data under CC BY 4.0 (see `LICENSE`).
+
 | Directory | Contents |
 |---|---|
 | `sunlight-patch/` | Patch against the Sunlight witness (commit in `SUNLIGHT_COMMIT`): LMS and two-level HSS in Go (`internal/hbs`), the hash-based cosigner, the leaf-state policies (`reserve`, `cas`, `local` and `local` with static sectors per replica), reuse within a freshness window, the per-log rate limit, anchor mode, and the tests and experiments. |
