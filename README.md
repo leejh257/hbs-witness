@@ -60,6 +60,16 @@ cosignature instead of failing it; `TestLMSOmitOnRefusal` checks it. A log in an
 answered without its anchor when the allocator gives no leaf, in either configuration
 (`TestLMSAnchorAllocatorFailure`).
 
+A failure of the hash-based key when it signs is handled in the same way
+(`TestLMSSignFailure`): where the witness may answer without the hash-based line, it does,
+and it takes no further leaf for the log until the rate-limit or anchor interval has
+passed. The rate limit also counts leaves whose commit failed, so that it holds while the
+store refuses writes (`TestLMSRateLimitStoreFailure`). The allocator file must be a regular
+file at the path that every process uses, not a symbolic link (`TestFileAllocatorSymlink`),
+and the wait for its lock is bounded (`TestFileAllocatorLockTimeout`). The fault experiment
+has a fifth fault, `ambiguous` (the store writes and reports a failure), and its oracle
+also detects the reuse of a leaf of the top tree of a two-level key.
+
 The hash-based cosignature has no assigned signed-note signature type. Key IDs are computed
 with the byte `0xff` that the format keeps for such types, followed by an identifier
 (`sigType` in `internal/hbs/cosigner.go`).
@@ -87,11 +97,11 @@ The hash-based cosignature is a research prototype and not a C2SP-specified cosi
 its signed-note signature type is `0xff` followed by an identifier (see above).
 
 `results/prototype/go_test_final.log` holds the output of `go test ./internal/hbs/
-./internal/witness/` on the final patch. The experiment result files were produced
-before the last revision of the patch, which changed the signature type identifier, the
-answers when the allocator fails, and added two checks (the top-tree signature is
-verified before it is recorded; the allocator refuses if its lock file was replaced).
-None of these is on a path that the reported runs exercise.
+./internal/witness/` on the final patch. The fault, allocator, anchor, replay and process
+experiments (`run_experiments.sh alloc anchor faults replay proc`) were run with the final
+patch. The latency sessions (`latency`, `range`) predate its last revision, which computes
+the hash-based line separately from the other lines, checks the lock file at each
+allocation and verifies the top-tree signature at each new bottom tree.
 
 ## Model checking
 

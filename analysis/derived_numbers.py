@@ -99,6 +99,14 @@ sens = {
     "4000_polling_logs_1h": 4000 * 24 + anchors + waste,
     "40000_polling_logs_1h": 40000 * 24 + anchors + waste,
 }
+sens["only_4_rekor_logs_anchored"] = d_o + 4 * 288 + waste
+r = waste / 64                          # observed restarts per day
+# RFC 8554, Section 9.2: a new bottom tree at every start, kept in memory only.
+# Top tree of height 15 over bottom trees of height 10: 2^25 leaves as well.
+for name, starts in (("rfc8554_h15_h10_one_process", r), ("rfc8554_h15_h10_two_replicas", 2 * r),
+                     ("rfc8554_h15_h10_ten_restarts", 10.0)):
+    sens[name] = d_o + anchors + starts * 1024
+sens["blocks_two_replicas"] = d_o + anchors + 2 * waste
 res["sensitivity_leaves_per_day"] = sens
 res["sensitivity_years"] = {k: years(v) for k, v in sens.items()}
 

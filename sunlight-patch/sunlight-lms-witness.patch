@@ -103,10 +103,10 @@ index 0000000..32c2879
 +}
 diff --git a/internal/hbs/anchor.go b/internal/hbs/anchor.go
 new file mode 100644
-index 0000000..2f7ab3b
+index 0000000..42eada6
 --- /dev/null
 +++ b/internal/hbs/anchor.go
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,56 @@
 +package hbs
 +
 +import (
@@ -155,16 +155,20 @@ index 0000000..2f7ab3b
 +		return nil
 +	}
 +	if c.N == 0 {
-+		return nil // the empty tree is a prefix of every tree
++		// The empty tree is a prefix of every tree, and it has one hash.
++		if c.Hash != emptyHash {
++			return errors.New("checkpoint of size zero does not have the hash of the empty tree")
++		}
++		return nil
 +	}
 +	return tlog.CheckTree(proof, a.N, a.Hash, c.N, c.Hash)
 +}
 diff --git a/internal/hbs/cosigner.go b/internal/hbs/cosigner.go
 new file mode 100644
-index 0000000..91e1506
+index 0000000..60b8de4
 --- /dev/null
 +++ b/internal/hbs/cosigner.go
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,588 @@
 +package hbs
 +
 +import (
@@ -300,6 +304,11 @@ index 0000000..91e1506
 +	}
 +	a.used = true
 +	t := uint64(a.s.Now().Unix())
++	if t == 0 {
++		// With a zero timestamp the signed structure is a subtree
++		// cosignature, which a stateful key must never make.
++		return nil, errors.New("hbs: refusing to sign with a zero timestamp")
++	}
 +	m, err := cosignedMessage(a.s.name, t, msg)
 +	if err != nil {
 +		return nil, err
@@ -341,7 +350,7 @@ index 0000000..91e1506
 +func (v *Verifier) Name() string    { return v.name }
 +func (v *Verifier) KeyHash() uint32 { return v.hash }
 +func (v *Verifier) Verify(msg, sig []byte) bool {
-+	if len(sig) < 8 {
++	if len(sig) < 8 || binary.BigEndian.Uint64(sig) == 0 {
 +		return false
 +	}
 +	m, err := cosignedMessage(v.name, binary.BigEndian.Uint64(sig), msg)
@@ -448,6 +457,8 @@ index 0000000..91e1506
 +	Limit uint32
 +	// KeyID, if set, must match the identifier recorded in the file.
 +	KeyID []byte
++	// LockTimeout bounds the wait for the file lock (default 5 s).
++	LockTimeout time.Duration
 +}
 +
 +// KeyID returns the identifier that allocator files record for a key.
@@ -525,6 +536,21 @@ index 0000000..91e1506
 +	return d.Sync()
 +}
 +
++// regularFile refuses an allocator path that is missing or is not a regular
++// file (a symbolic link, for example).
++func regularFile(path string) error {
++	fi, err := os.Lstat(path)
++	if os.IsNotExist(err) {
++		return fmt.Errorf("hbs: allocator file %s is missing; it is created once per key and a missing file is never treated as a new key", filepath.Base(path))
++	} else if err != nil {
++		return err
++	}
++	if !fi.Mode().IsRegular() {
++		return fmt.Errorf("hbs: allocator file %s is not a regular file (a symbolic link?); give the path of the file itself", filepath.Base(path))
++	}
++	return nil
++}
++
 +func (a *FileAllocator) read() (uint64, []byte, error) {
 +	b, err := os.ReadFile(a.Path)
 +	if os.IsNotExist(err) {
@@ -546,13 +572,33 @@ index 0000000..91e1506
 +func (a *FileAllocator) Alloc() (uint32, error) {
 +	a.mu.Lock()
 +	defer a.mu.Unlock()
++	// The allocator file must be a regular file at the path that every
++	// process uses. Through a symbolic link, the rename below would replace
++	// the link and leave the file it names behind, and a process that uses
++	// the other name would be handed the same blocks.
++	if err := regularFile(a.Path); err != nil {
++		return 0, err
++	}
 +	lock, err := os.OpenFile(a.Path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 +	if err != nil {
 +		return 0, err
 +	}
 +	defer lock.Close()
-+	if err := lockFile(lock); err != nil {
-+		return 0, err
++	// A process that hangs while it holds the lock must not stall every
++	// request of the others: give up after LockTimeout (default 5 s).
++	wait := a.LockTimeout
++	if wait == 0 {
++		wait = 5 * time.Second
++	}
++	for deadline := time.Now().Add(wait); ; {
++		err := tryLockFile(lock)
++		if err == nil {
++			break
++		}
++		if !errors.Is(err, errLockBusy) || time.Now().After(deadline) {
++			return 0, fmt.Errorf("hbs: allocator lock not obtained: %w", err)
++		}
++		time.Sleep(2 * time.Millisecond)
 +	}
 +	defer unlockFile(lock)
 +	// The lock excludes other processes only if all of them lock the same
@@ -713,10 +759,10 @@ index 0000000..91e1506
 +}
 diff --git a/internal/hbs/hss.go b/internal/hbs/hss.go
 new file mode 100644
-index 0000000..d2ec358
+index 0000000..e22b4d6
 --- /dev/null
 +++ b/internal/hbs/hss.go
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,375 @@
 +package hbs
 +
 +import (
@@ -838,10 +884,9 @@ index 0000000..d2ec358
 +		}
 +		k.Generated++
 +		if k.Dir != "" {
-+			tmp := k.nodeFile(t) + ".tmp"
-+			if err := os.WriteFile(tmp, b.nodes(), 0o600); err == nil {
-+				os.Rename(tmp, k.nodeFile(t))
-+			}
++			// A cache of public values: if it cannot be written, the tree
++			// is computed again at the next start.
++			writeFileSync(k.nodeFile(t), b.nodes())
 +		}
 +	}
 +	k.trees[t] = b
@@ -999,6 +1044,21 @@ index 0000000..d2ec358
 +	return s0, rest[:24+L.m], rest[24+L.m:], true
 +}
 +
++// TopPart returns, for a two-level signature, the leaf of the top tree and
++// the part that this leaf made and certified: the top-tree signature and the
++// public key of the bottom tree. Two signatures with the same top leaf and
++// different top parts are a reuse of a one-time key of the top tree.
++func TopPart(pub, sig []byte) (leaf uint32, top []byte, ok bool) {
++	if len(pub) < 4 {
++		return 0, nil, false
++	}
++	s0, pub1, _, ok := splitHSS(pub[4:], sig)
++	if !ok || len(s0) < 4 {
++		return 0, nil, false
++	}
++	return binary.BigEndian.Uint32(s0), append(append([]byte(nil), s0...), pub1...), true
++}
++
 +// VerifyHSS checks a two-level signature against a public key from HSSKey.PublicKey.
 +func VerifyHSS(pub, msg, sig []byte) bool {
 +	if len(pub) < 4 || binary.BigEndian.Uint32(pub) != 2 {
@@ -1053,8 +1113,9 @@ index 0000000..d2ec358
 +}
 +
 +// privateKeyFromNodes rebuilds a key from stored nodes, or returns nil if the
-+// data does not fit. A corrupted file can only make signatures that fail to
-+// verify: the nodes are public values and carry no signing state.
++// data does not fit. The nodes are public values and carry no signing state; a
++// damaged leaf that the checks below miss can only make signatures that fail
++// to verify.
 +func privateKeyFromNodes(lt, ot uint32, seed []byte, I [16]byte, raw []byte) *PrivateKey {
 +	L, O := lmsTable[lt], otsTable[ot]
 +	N := 1 << L.h
@@ -1066,22 +1127,28 @@ index 0000000..d2ec358
 +	for r := 1; r < 2*N; r++ {
 +		k.tree[r] = raw[(r-1)*L.m : r*L.m]
 +	}
-+	// Spot-check: the root must follow from its children.
-+	if string(h(L.m, I[:], u32(1), dINTR, k.tree[2], k.tree[3])) != string(k.tree[1]) {
-+		return nil
++	// Every inner node must follow from its children: a file that is cut,
++	// zero-filled or damaged anywhere above the leaves is not used. The
++	// leaves are checked through the root, which the record of
++	// HSSKey.certify binds to the key.
++	for r := N - 1; r >= 1; r-- {
++		if string(h(L.m, I[:], u32(uint32(r)), dINTR, k.tree[2*r], k.tree[2*r+1])) != string(k.tree[r]) {
++			return nil
++		}
 +	}
 +	return k
 +}
 diff --git a/internal/hbs/hss_test.go b/internal/hbs/hss_test.go
 new file mode 100644
-index 0000000..5191c5a
+index 0000000..d50a793
 --- /dev/null
 +++ b/internal/hbs/hss_test.go
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,522 @@
 +package hbs
 +
 +import (
 +	"bytes"
++	"encoding/base64"
 +	"encoding/json"
 +	"errors"
 +	"fmt"
@@ -1166,17 +1233,37 @@ index 0000000..5191c5a
 +		}
 +	}
 +	os.WriteFile(k.certFile(21), cert, 0o600)
-+	// A damaged node file changes the bottom tree's root. The top leaf has
-+	// already signed the true root, so the key must refuse instead of signing
-+	// a second value with it.
++	// A node file with a damaged inner node is not used: the tree is computed
++	// again and signing goes on.
 +	raw, err := os.ReadFile(k.nodeFile(21))
 +	if err != nil {
 +		t.Fatal(err)
 +	}
++	good := append([]byte(nil), raw...)
++	raw[5*lmsTable[LMS_SHA256_M24_H5].m] ^= 1
++	if err := os.WriteFile(k.nodeFile(21), raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	kd, _ := NewHSSKey(LMS_SHA256_M24_H5, LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, seed, I)
++	kd.Dir = dir
++	if s, err := kd.SignAt(701, msg); err != nil || !VerifyHSS(kd.PublicKey(), msg, s) {
++		t.Fatalf("damaged inner node: err = %v", err)
++	}
++	if kd.Generated != 1 {
++		t.Fatalf("a damaged node file was used (%d trees computed)", kd.Generated)
++	}
++	raw = good
++	// A node file that is consistent in itself but has another root stands
++	// for a tree that was computed wrongly. The top leaf has already signed
++	// the true root, so the key must refuse instead of signing a second
++	// value with it.
 +	L := lmsTable[LMS_SHA256_M24_H5]
-+	fake := h(L.m, derive(16, seed, "bottom-id", 21), u32(1), dINTR, raw[L.m:2*L.m], raw[3*L.m:4*L.m]) // passes the loader's spot check
-+	copy(raw[:L.m], fake)
-+	copy(raw[2*L.m:3*L.m], raw[3*L.m:4*L.m])
++	N := 1 << L.h
++	node := func(r int) []byte { return raw[(r-1)*L.m : r*L.m] }
++	node(N)[0] ^= 1 // the first leaf, then every node above it
++	for r := N / 2; r >= 1; r /= 2 {
++		copy(node(r), h(L.m, derive(16, seed, "bottom-id", 21), u32(uint32(r)), dINTR, node(2*r), node(2*r+1)))
++	}
 +	if err := os.WriteFile(k.nodeFile(21), raw, 0o600); err != nil {
 +		t.Fatal(err)
 +	}
@@ -1495,6 +1582,90 @@ index 0000000..5191c5a
 +		t.Fatalf("second attempt: err = %v, want ErrRootMismatch", err)
 +	}
 +}
++
++// The allocator file must be a regular file: through a symbolic link, the
++// file it names and the link would hand out the same blocks.
++func TestFileAllocatorSymlink(t *testing.T) {
++	dir := t.TempDir()
++	real := filepath.Join(dir, "vol", "alloc")
++	if err := os.Mkdir(filepath.Dir(real), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	id := []byte("key")
++	if err := CreateFileAllocator(real, id); err != nil {
++		t.Fatal(err)
++	}
++	link := filepath.Join(dir, "alloc")
++	if err := os.Symlink(real, link); err != nil {
++		t.Skip("no symbolic links here")
++	}
++	viaLink := &FileAllocator{Path: link, Size: 4, KeyID: id}
++	if q, err := viaLink.Alloc(); err == nil {
++		t.Fatalf("allocated block %d through a symbolic link", q)
++	}
++	direct := &FileAllocator{Path: real, Size: 4, KeyID: id}
++	if q, err := direct.Alloc(); err != nil || q != 0 {
++		t.Fatalf("direct path: block %d, err %v", q, err)
++	}
++	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
++		t.Fatal("the link was replaced")
++	}
++}
++
++// A process that holds the allocator lock and hangs must not stall the others
++// for ever, and the wait must not hand out a block.
++func TestFileAllocatorLockTimeout(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "alloc")
++	id := []byte("key")
++	if err := CreateFileAllocator(path, id); err != nil {
++		t.Fatal(err)
++	}
++	holder, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer holder.Close()
++	if err := tryLockFile(holder); err != nil {
++		t.Skip("no file locks here")
++	}
++	a := &FileAllocator{Path: path, Size: 4, KeyID: id, LockTimeout: 50 * time.Millisecond}
++	if q, err := a.Alloc(); err == nil {
++		t.Fatalf("allocated block %d while another process holds the lock", q)
++	}
++	unlockFile(holder)
++	if q, err := a.Alloc(); err != nil || q != 0 {
++		t.Fatalf("after the lock was released: block %d, err %v", q, err)
++	}
++}
++
++// A cosignature with a zero timestamp would be a subtree cosignature: the
++// signer refuses to make one and the verifier to accept one.
++func TestZeroTimestamp(t *testing.T) {
++	var I [16]byte
++	key, err := NewPrivateKey(LMS_SHA256_M24_H5, LMOTS_SHA256_N24_W8, make([]byte, 32), I)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := NewCosigner("example.com/witness", key)
++	cp := []byte("example.com/log\n1\n" + base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n")
++	s.Now = func() time.Time { return time.Unix(0, 0) }
++	if _, err := s.Armed(0).Sign(cp); err == nil {
++		t.Fatal("signed with a zero timestamp")
++	}
++	s.Now = func() time.Time { return time.Unix(1, 0) }
++	sig, err := s.Armed(1).Sign(cp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !s.Verifier().Verify(cp, sig) {
++		t.Fatal("a valid cosignature does not verify")
++	}
++	m, _ := cosignedMessage("example.com/witness", 0, cp)
++	raw, _ := key.SignAt(2, m)
++	if s.Verifier().Verify(cp, append(make([]byte, 8), raw...)) {
++		t.Fatal("accepted a cosignature with a zero timestamp")
++	}
++}
 diff --git a/internal/hbs/lms.go b/internal/hbs/lms.go
 new file mode 100644
 index 0000000..10553e4
@@ -1748,10 +1919,10 @@ index 0000000..10553e4
 +}
 diff --git a/internal/hbs/lock_other.go b/internal/hbs/lock_other.go
 new file mode 100644
-index 0000000..eac0d97
+index 0000000..754df0b
 --- /dev/null
 +++ b/internal/hbs/lock_other.go
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 +
 +package hbs
@@ -1761,28 +1932,41 @@ index 0000000..eac0d97
 +	"os"
 +)
 +
++var errLockBusy = errors.New("held by another process")
++
 +// FileAllocator needs flock, which this prototype uses on Linux, macOS and
 +// the BSDs only; elsewhere every allocation fails.
-+func lockFile(f *os.File) error {
++func tryLockFile(f *os.File) error {
 +	return errors.New("hbs: FileAllocator needs file locks, not implemented on this system")
 +}
 +func unlockFile(f *os.File) error { return nil }
 diff --git a/internal/hbs/lock_unix.go b/internal/hbs/lock_unix.go
 new file mode 100644
-index 0000000..affa5c1
+index 0000000..72c016b
 --- /dev/null
 +++ b/internal/hbs/lock_unix.go
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,22 @@
 +//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
 +
 +package hbs
 +
 +import (
++	"errors"
 +	"os"
 +	"syscall"
 +)
 +
-+func lockFile(f *os.File) error   { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX) }
++var errLockBusy = errors.New("held by another process")
++
++// tryLockFile takes the exclusive lock if it is free and returns errLockBusy
++// if another process holds it.
++func tryLockFile(f *os.File) error {
++	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
++	if errors.Is(err, syscall.EWOULDBLOCK) {
++		return errLockBusy
++	}
++	return err
++}
 +func unlockFile(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
 diff --git a/internal/hbs/tall_test.go b/internal/hbs/tall_test.go
 new file mode 100644
@@ -1853,10 +2037,10 @@ index 0000000..75cb5fc
 +}
 diff --git a/internal/witness/lms.go b/internal/witness/lms.go
 new file mode 100644
-index 0000000..204052a
+index 0000000..0af8f30
 --- /dev/null
 +++ b/internal/witness/lms.go
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,314 @@
 +package witness
 +
 +// Research prototype: stateful hash-based (LMS) cosignatures for the witness.
@@ -1886,10 +2070,15 @@ index 0000000..204052a
 +// the process had crashed at that point (the signature is never released).
 +var testingOnlyAfterSign func(origin string) error
 +
++// testingOnlyLMSSignError, if not nil, can make the hash-based signature of a
++// request fail after its leaf was taken.
++var testingOnlyLMSSignError func(origin string) error
++
 +type lmsStats struct {
 +	signed, reused, rateLimited, allocs atomic.Int64
 +	anchored, anchorSkipped             atomic.Int64
 +	omitted                             atomic.Int64
++	signError                           atomic.Value // the last signing error of the hash-based key
 +	// The block that this process holds under the "reserve" policy: leaves
 +	// [next, end), for all logs. It lives in process memory only.
 +	blockMu    sync.Mutex
@@ -1966,7 +2155,14 @@ index 0000000..204052a
 +		(w.c.LMSMaxReuseAge == 0 || age < w.c.LMSMaxReuseAge) {
 +		return line, nil, last, nil
 +	}
-+	if w.c.LMSMinInterval > 0 && !last.IsZero() && now.Sub(last) < w.c.LMSMinInterval {
++	// The limit counts from the last committed cosignature, which all
++	// replicas see, and from the last leaf that this process took for the
++	// log, so that it also holds while the store refuses writes.
++	spent := last
++	if l.spentApplies(stored) && l.lmsSpent.After(spent) {
++		spent = l.lmsSpent
++	}
++	if w.c.LMSMinInterval > 0 && !spent.IsZero() && now.Sub(spent) < w.c.LMSMinInterval {
 +		w.lms.rateLimited.Add(1)
 +		return nil, nil, last, errLMSRateLimited
 +	}
@@ -2080,6 +2276,10 @@ index 0000000..204052a
 +	name, kh := w.s3.Name(), w.s3.KeyHash()
 +	cs, line, found := hbs.FindCosignature(stored, name, kh)
 +	last := l.lmsAnchorLast
++	if l.spentApplies(stored) && l.lmsSpent.After(last) {
++		// a leaf taken for an anchor that was not committed counts as well
++		last = l.lmsSpent
++	}
 +	if t, ok := hbs.FindAnchorMark(stored, name, kh); ok && t.After(last) {
 +		last = t
 +	}
@@ -2122,12 +2322,45 @@ index 0000000..204052a
 +	}
 +	return nil, w.s3.Armed(q), nil, nil
 +}
++
++// LMSSignError returns the last error of the hash-based key when it signed,
++// if any.
++func (w *Witness) LMSSignError() string {
++	s, _ := w.lms.signError.Load().(string)
++	return s
++}
++
++// lmsMarkFor returns the mark that carries the time of the log's last
++// hash-based cosignature to the next stored note, when the new note has none.
++func (w *Witness) lmsMarkFor(l *logState, stored []byte) []byte {
++	name, kh := w.s3.Name(), w.s3.KeyHash()
++	last := l.lmsAnchorLast
++	if t, ok := hbs.FindAnchorMark(stored, name, kh); ok && t.After(last) {
++		last = t
++	}
++	if cs, _, ok := hbs.FindCosignature(stored, name, kh); ok {
++		if t := time.Unix(int64(binary.BigEndian.Uint64(cs[:8])), 0); t.After(last) {
++			last = t
++		}
++	}
++	if last.IsZero() {
++		return nil
++	}
++	return hbs.AnchorMark(name, kh, last)
++}
++
++// spentApplies reports whether the leaf that this process took without
++// committing a cosignature still counts for the rate limit and the anchor
++// interval (see logState.lmsSpent).
++func (l *logState) spentApplies(stored []byte) bool {
++	return !l.lmsSpent.IsZero() && (l.lmsSpentOn == nil || bytes.Equal(l.lmsSpentOn, stored))
++}
 diff --git a/internal/witness/lms_proc_test.go b/internal/witness/lms_proc_test.go
 new file mode 100644
-index 0000000..7e54c59
+index 0000000..1678f42
 --- /dev/null
 +++ b/internal/witness/lms_proc_test.go
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,454 @@
 +package witness
 +
 +import (
@@ -2382,7 +2615,8 @@ index 0000000..7e54c59
 +
 +	res := procResult{Experiment: "proc-kill", Policy: policy, Seconds: seconds, Replicas: replicas}
 +	var requests, responses, cosigs, badSigs, kills, duplicates, refused, unreachable atomic.Int64
-+	var mu sync.Mutex // guards byLeaf and violations
++	var mu sync.Mutex // guards byLeaf, topSeen and violations
++	var topSeen topOracle
 +	byLeaf := map[uint32][]byte{}
 +	violations := 0
 +	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
@@ -2427,6 +2661,9 @@ index 0000000..7e54c59
 +			violations++
 +		}
 +		byLeaf[leaf] = append([]byte(nil), cs[8:]...)
++		if topSeen.reused(cosigner.Key(), cs[8:]) {
++			violations++
++		}
 +	}
 +
 +	stop := make(chan struct{})
@@ -2580,10 +2817,10 @@ index 0000000..7e54c59
 +}
 diff --git a/internal/witness/lms_test.go b/internal/witness/lms_test.go
 new file mode 100644
-index 0000000..7eb5729
+index 0000000..eba46f1
 --- /dev/null
 +++ b/internal/witness/lms_test.go
-@@ -0,0 +1,1682 @@
+@@ -0,0 +1,1887 @@
 +package witness
 +
 +import (
@@ -2609,6 +2846,7 @@ index 0000000..7eb5729
 +	"strconv"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -2960,6 +3198,7 @@ index 0000000..7eb5729
 +type releaseOracle struct {
 +	mu         sync.Mutex
 +	byLeaf     map[uint32][]byte
++	top        topOracle
 +	violations int
 +	verified   int
 +	badSig     int
@@ -2985,7 +3224,53 @@ index 0000000..7eb5729
 +			o.violations++
 +		}
 +		o.byLeaf[leaf] = append([]byte(nil), lms...)
++		if o.top.reused(w.s3.Key(), lms) {
++			o.violations++
++		}
 +	}
++}
++
++// topOracle detects the reuse of a one-time key of the top tree of a
++// two-level key: two released signatures in which the same top leaf certifies
++// different bottom trees, or does so with different signatures. The leaf
++// index of the whole signature does not show this.
++type topOracle map[uint32][]byte
++
++func (o *topOracle) reused(key hbs.Key, sig []byte) bool {
++	if key.Alg() != hbs.AlgCosignatureHSS {
++		return false
++	}
++	leaf, top, ok := hbs.TopPart(key.PublicKey(), sig)
++	if !ok {
++		return true
++	}
++	if *o == nil {
++		*o = topOracle{}
++	}
++	prev, seen := (*o)[leaf]
++	(*o)[leaf] = top
++	return seen && !bytes.Equal(prev, top)
++}
++
++// faultyLock wraps a lock backend. mode decides the fate of each Replace: 0
++// as usual; 1 it fails and nothing is written; 2 it is written and an error is
++// returned all the same (an ambiguous commit).
++type faultyLock struct {
++	ctlog.LockBackend
++	mode func() int
++}
++
++func (f *faultyLock) Replace(ctx context.Context, old ctlog.LockedCheckpoint, new []byte) (ctlog.LockedCheckpoint, error) {
++	switch f.mode() {
++	case 1:
++		return nil, errors.New("injected store failure")
++	case 2:
++		if _, err := f.LockBackend.Replace(ctx, old, new); err != nil {
++			return nil, err
++		}
++		return nil, errors.New("injected ambiguous commit")
++	}
++	return f.LockBackend.Replace(ctx, old, new)
 +}
 +
 +// ---- functional test (runs by default) ----
@@ -3336,6 +3621,21 @@ index 0000000..7eb5729
 +		ws[i] = s.start(t, locals[i], true)
 +		o.hook(ws[i])
 +	}
++	// "ambiguous": the store writes a checkpoint and reports an error, for 2%
++	// of the writes.
++	var ambiguous atomic.Bool
++	if fault == "ambiguous" {
++		s.store = &faultyLock{LockBackend: s.lock, mode: func() int {
++			if ambiguous.Swap(false) {
++				return 2
++			}
++			return 0
++		}}
++		for i := range ws {
++			ws[i] = s.start(t, locals[i], true)
++			o.hook(ws[i])
++		}
++	}
 +	var crashArmed bool
 +	testingOnlyAfterSign = func(string) error {
 +		if crashArmed {
@@ -3420,6 +3720,10 @@ index 0000000..7eb5729
 +			l.grow(1 + rng.IntN(5))
 +		}
 +		inst := rng.IntN(nInst)
++		if fault == "ambiguous" && rng.Float64() < 0.02 {
++			ambiguous.Store(true)
++			res.Crashes++ // counted in the same column: injected faults
++		}
 +		crashArmed = fault == "crash" && rng.Float64() < 0.02
 +		if crashArmed {
 +			res.Crashes++
@@ -3484,7 +3788,7 @@ index 0000000..7eb5729
 +		if os.Getenv("LMS_ANCHOR") != "" && policy != "reserve" {
 +			continue // anchor mode needs the reserve policy
 +		}
-+		faults := []string{"none", "crash", "ha", "restore"}
++		faults := []string{"none", "crash", "ambiguous", "ha", "restore"}
 +		if f := os.Getenv("LMS_FAULTS"); f != "" {
 +			faults = strings.Split(f, ",") // e.g. ha-restore: two replicas and a restore
 +		}
@@ -3758,6 +4062,7 @@ index 0000000..7eb5729
 +	var mu sync.Mutex
 +	usedBy := map[string]int{}
 +	leafSeen := map[uint32][]byte{}
++	var topSeen topOracle
 +	violations := 0
 +	var totals [6]int64 // signed, reused, rateLimited, allocs, anchored, skipped
 +	var w *Witness
@@ -3779,11 +4084,18 @@ index 0000000..7eb5729
 +			mu.Lock()
 +			defer mu.Unlock()
 +			usedBy[origin]++
-+			cs, _, _ := hbs.FindCosignature(signed, w.s3.Name(), w.s3.KeyHash())
++			cs, _, found := hbs.FindCosignature(signed, w.s3.Name(), w.s3.KeyHash())
++			if !found {
++				violations++
++				return
++			}
 +			if prev, ok := leafSeen[leaf]; ok && !bytes.Equal(prev, cs) {
 +				violations++
 +			}
-+			leafSeen[leaf] = cs[:16]
++			leafSeen[leaf] = append([]byte(nil), cs...)
++			if topSeen.reused(w.s3.Key(), cs[8:]) {
++				violations++
++			}
 +		}
 +	}
 +	launch()
@@ -4266,8 +4578,138 @@ index 0000000..7eb5729
 +		}
 +	}
 +}
++
++// A failure of the hash-based key when it signs must not take the other
++// cosignatures with it where the witness may answer without the hash-based
++// line (anchor mode; add configuration with LMSOmitOnRefusal), and must not
++// cost a leaf at every request while it lasts.
++func TestLMSSignFailure(t *testing.T) {
++	defer func() { testingOnlyLMSSignError = nil }()
++	for _, mode := range []string{"add-omit", "anchor", "replace"} {
++		testingOnlyLMSSignError = nil
++		l := newFakeLog(t, "example.com/signfail-"+mode)
++		s := newLMSSetup(t, "reserve", []*fakeLog{l})
++		s.alloc.Size = 64
++		s.minIntv = time.Minute
++		switch mode {
++		case "add-omit":
++			s.omit = true
++		case "anchor":
++			s.replace = true
++			s.anchor, s.anchorIntv = map[string]bool{l.origin: true}, time.Minute
++		case "replace":
++			s.replace = true
++		}
++		w := s.start(t, nil, true)
++		clock := time.Now()
++		w.s3.Now = func() time.Time { return clock }
++		hb, ml, ed := w.s3.Verifier(), w.s2.Verifier(), w.s1.Verifier()
++		has := func(full []byte, v note.Verifier) bool {
++			_, err := note.Open(full, note.VerifierList(v))
++			return err == nil
++		}
++		var size int64
++		pending := false // the last checkpoint was not cosigned and is offered again
++		step := func() (int, bool) {
++			t.Helper()
++			if !pending {
++				l.grow(1)
++			}
++			pending = false
++			cp := l.checkpoint()
++			req := l.request(size)
++			if size == 0 {
++				req = request(0, nil, cp)
++			}
++			code, body := addCheckpoint(t, w, req)
++			if code != http.StatusOK {
++				pending = true
++				return code, false
++			}
++			size = l.n
++			full := append(append([]byte{}, cp...), body...)
++			if !has(full, ed) || (mode != "replace" && !has(full, ml)) {
++				t.Fatalf("%s: response lacks a cosignature of today's witness", mode)
++			}
++			return code, has(full, hb)
++		}
++		if code, ok := step(); code != http.StatusOK || !ok {
++			t.Fatalf("%s: no first hash-based cosignature (%d)", mode, code)
++		}
++		first := w.lms.next
++		testingOnlyLMSSignError = func(string) error { return errors.New("injected signing failure") }
++		clock = clock.Add(2 * time.Minute)
++		for i := 0; i < 10; i++ {
++			clock = clock.Add(5 * time.Second)
++			code, ok := step()
++			if ok {
++				t.Fatalf("%s: a hash-based cosignature although signing fails", mode)
++			}
++			if mode != "replace" && code != http.StatusOK {
++				t.Fatalf("%s: request %d got %d, want 200 without the hash-based line", mode, i, code)
++			}
++			if mode == "replace" && code == http.StatusOK {
++				t.Fatalf("%s: request %d was answered without its post-quantum line", mode, i)
++			}
++		}
++		// ten requests in 50 s, limit one minute: one leaf, not ten
++		if spent := w.lms.next - first; spent != 1 {
++			t.Fatalf("%s: %d leaves spent while signing failed, want 1", mode, spent)
++		}
++		if mode != "replace" && w.LMSSignError() == "" {
++			t.Fatalf("%s: the signing error is not reported", mode)
++		}
++		testingOnlyLMSSignError = nil
++		clock = clock.Add(2 * time.Minute)
++		if code, ok := step(); code != http.StatusOK || !ok {
++			t.Fatalf("%s: no hash-based cosignature after the key works again (%d)", mode, code)
++		}
++	}
++}
++
++// While the store refuses writes, the rate limit still bounds the leaves that
++// a log can make the witness spend.
++func TestLMSRateLimitStoreFailure(t *testing.T) {
++	l := newFakeLog(t, "example.com/storefail")
++	s := newLMSSetup(t, "reserve", []*fakeLog{l})
++	s.alloc.Size = 64
++	s.replace = true
++	s.minIntv = time.Minute
++	var failing atomic.Bool
++	s.store = &faultyLock{LockBackend: s.lock, mode: func() int {
++		if failing.Load() {
++			return 1
++		}
++		return 0
++	}}
++	w := s.start(t, nil, true)
++	clock := time.Now()
++	w.s3.Now = func() time.Time { return clock }
++	l.grow(1)
++	if code, body := addCheckpoint(t, w, request(0, nil, l.checkpoint())); code != http.StatusOK {
++		t.Fatalf("first checkpoint: %d %q", code, body)
++	}
++	first := w.lms.next
++	failing.Store(true)
++	clock = clock.Add(2 * time.Minute)
++	for i := 0; i < 24; i++ { // four minutes, a request every ten seconds
++		l.grow(1)
++		if code, _ := addCheckpoint(t, w, l.request(1)); code == http.StatusOK {
++			t.Fatal("a request was answered although the store refuses writes")
++		}
++		clock = clock.Add(10 * time.Second)
++	}
++	if spent := w.lms.next - first; spent != 4 {
++		t.Fatalf("%d leaves spent in four minutes of store failure, want 4", spent)
++	}
++	failing.Store(false)
++	clock = clock.Add(time.Minute)
++	if code, body := addCheckpoint(t, w, l.request(1)); code != http.StatusOK {
++		t.Fatalf("after the store works again: %d %q", code, body)
++	}
++}
 diff --git a/internal/witness/witness.go b/internal/witness/witness.go
-index 8abcd01..2da86a3 100644
+index 8abcd01..1631231 100644
 --- a/internal/witness/witness.go
 +++ b/internal/witness/witness.go
 @@ -29,6 +29,7 @@ import (
@@ -4397,17 +4839,25 @@ index 8abcd01..2da86a3 100644
  	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
  	ticketAEAD cipher.AEAD
  	m          metrics
-@@ -232,6 +338,9 @@ type logState struct {
+@@ -232,6 +338,17 @@ type logState struct {
  	// [logState.mirrorCheckpointLocked].
  	nextEntry        int64                  // can be -1 if not set yet
  	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
 +
 +	// When this process last anchored this log (anchor mode).
 +	lmsAnchorLast time.Time
++	// When this process last took a leaf for this log without committing a
++	// cosignature, because signing or the store failed: the rate limit and
++	// the anchor interval count such leaves too. After a failed commit this
++	// holds only while the stored note is still lmsSpentOn; if it changed,
++	// another replica or the commit itself advanced it, and its timestamps
++	// decide.
++	lmsSpent   time.Time
++	lmsSpentOn []byte
  }
  
  func newLogState(origin string) *logState {
-@@ -396,6 +505,43 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
+@@ -396,6 +513,43 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
  	}
  
  	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
@@ -4451,7 +4901,7 @@ index 8abcd01..2da86a3 100644
  
  	if config.MirrorName != "" {
  		if config.MirrorName == config.Name {
-@@ -764,6 +910,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
+@@ -764,6 +918,11 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
  		return
  	}
  	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
@@ -4463,10 +4913,13 @@ index 8abcd01..2da86a3 100644
  	if err, ok := err.(*conflictError); ok {
  		rw.Header().Set("Content-Type", "text/x.tlog.size")
  		rw.WriteHeader(http.StatusConflict)
-@@ -895,9 +1046,44 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -895,9 +1054,65 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
  	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
  	// Include the log's signature that we verified, but not any unverified
  	// signatures, which might be maliciously crafted to collide with our signature.
+-	signed, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
+-		Origin: origin, Tree: tlog.Tree{N: newSize, Hash: newHash},
+-	}.String(), Sigs: submitted.Sigs}, w.s1, w.s2)
 +	signers := []note.Signer{w.s1, w.s2}
 +	lmsAnchor := w.s3 != nil && w.c.LMSAnchorLogs[origin]
 +	if w.s3 != nil && w.c.LMSReplaceMLDSA && !lmsAnchor {
@@ -4484,14 +4937,34 @@ index 8abcd01..2da86a3 100644
 +		if err != nil {
 +			return nil, err
 +		}
-+		if lmsArmed != nil {
-+			signers = append(signers, lmsArmed)
++	}
++	text := torchwood.Checkpoint{Origin: origin, Tree: tlog.Tree{N: newSize, Hash: newHash}}.String()
++	if lmsArmed != nil {
++		// The hash-based line is made first and by itself, so that a failure
++		// of the stateful key (a lost key directory, a damaged tree file, a
++		// signature that fails its check) does not take the other
++		// cosignatures with it where the witness may answer without the line.
++		line, err := note.Sign(&note.Note{Text: text}, lmsArmed)
++		if testingOnlyLMSSignError != nil && err == nil {
++			err = testingOnlyLMSSignError(origin)
++		}
++		if err == nil {
++			lmsReuse = line[len(text)+1:] // the signature line, after the blank line
++		} else if lmsAnchor || w.c.LMSOmitOnRefusal {
++			l.lmsSpent, l.lmsSpentOn = w.s3.Now(), nil
++			w.lms.signError.Store(err.Error())
++			w.lms.omitted.Add(1)
++			lmsMark = w.lmsMarkFor(l, known.Bytes)
++		} else {
++			l.lmsSpent, l.lmsSpentOn = w.s3.Now(), nil
++			return nil, fmtErrorf("internal error: failed to sign note")
++		}
++		if err != nil {
++			lmsArmed = nil
 +		}
 +	}
- 	signed, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
- 		Origin: origin, Tree: tlog.Tree{N: newSize, Hash: newHash},
--	}.String(), Sigs: submitted.Sigs}, w.s1, w.s2)
-+	}.String(), Sigs: submitted.Sigs}, signers...)
++	lmsNew := lmsArmed != nil
++	signed, err := note.Sign(&note.Note{Text: text, Sigs: submitted.Sigs}, signers...)
 +	if err == nil && lmsReuse != nil {
 +		signed = append(signed, lmsReuse...)
 +	}
@@ -4509,11 +4982,17 @@ index 8abcd01..2da86a3 100644
  	if err != nil {
  		// Don't return the error here and below, to avoid leaking the signature
  		// before the backend compare-and-swap succeeds, which is the ultimate
-@@ -923,9 +1109,27 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+@@ -920,12 +1135,33 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
+ 	if err != nil {
+ 		// We don't know if it was persisted, let it be re-fetched at the next update.
+ 		l.checkpoint = nil
++		if lmsNew {
++			l.lmsSpent, l.lmsSpentOn = w.s3.Now(), append([]byte(nil), known.Bytes...)
++		}
  		return nil, fmtErrorf("internal error: failed to store new checkpoint")
  	}
  	l.checkpoint = newLock
-+	if lmsArmed != nil {
++	if lmsNew {
 +		if lmsAnchor {
 +			l.lmsAnchorLast = w.s3.Now()
 +			w.lms.anchored.Add(1)
