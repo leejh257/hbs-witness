@@ -12,7 +12,7 @@ The version that the submitted manuscript describes is release `v1.0.0`, archive
 > Standards to Transparency-Log Witnesses", version 1.0.0. Zenodo, 2027.
 > https://doi.org/10.5281/zenodo.25901866
 
-Code is under the ISC licence and data under CC BY 4.0 (see `LICENSE`).
+Code is under the ISC licence (`LICENSE`) and data under CC BY 4.0 (`data/LICENSE`); see the Licence section below.
 
 | Directory | Contents |
 |---|---|
